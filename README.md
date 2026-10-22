@@ -121,6 +121,10 @@ covers everything you've already submitted or drafted.
 Time-window scans: `python3 bin/poll-repo.py --max-age-days 7 --ignore-seen` shows everything
 posted in the past week without recording it.
 
+Newsletter leads: `bin/mail-leads.py add --list <name> --date YYYY-MM-DD --msg <id> < leads.txt` takes
+`Company :: Role :: link :: Location` lines an agent transcribed from job-listing emails, drops any
+position the polled feeds already cover, runs the rest through the same filters, and queues what is left.
+
 ## What it will not do
 
 Submit applications · create accounts · type or set passwords · solve CAPTCHAs ·

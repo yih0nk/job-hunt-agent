@@ -20,6 +20,10 @@ thresholds:
 hard_gates:
   - "Defense or defense-adjacent company or role (hard no) — see preferences defense_companies / exclude_role_keywords"
   - "JD requires US citizenship / US person / green card (ITAR, clearance-in-practice)"
+  - "Work authorization excludes F-1/CPT/OPT by name, excludes school sponsorship, or requires authorization 'on a permanent basis' / 'for any employer' / 'without restrictions'"
+# NOT a hard gate (2026-09-29): plain "no sponsorship" / "will not sponsor now or in the future".
+# CPT is not employer sponsorship. Score normally, dock eligibility 3-5, flag it in the package.
+# NOT a hard gate: ATS first-publish date older than 7 days. Only CLOSED postings are dropped.
   - "Role is grad-only / new-grad full-time / not an internship"
   - "Term is not the target term (see preferences.target_term)"
-  - "Location is not remote and not in an acceptable metro (see preferences.locations)"
+  - "Location is not in the allowlist (Yihan, 2026-10-14; preferences.locations.allowlist): all of CA, all of WA, NYC metro, Greater Boston, Chicagoland, Austin, Dallas-Fort Worth, US-remote, or Canada. A multi-site posting passes if any allowed site is offered."

@@ -46,9 +46,17 @@ LINK = re.compile(r"\[(.*?)\]\((.*?)\)")
 
 
 def age_to_days(s: str | None):
-    """'0d', '3d', '2w', '1mo', '1h', '1y' -> days. None if unknown."""
+    """'0d', '3d', '2w', '1mo', '1h', '1y' -> days; an ISO 'YYYY-MM-DD' Posted date
+    (Jobbie) -> exact days since. None if unknown."""
     if not s:
         return None
+    iso = re.match(r"\s*(\d{4})-(\d{2})-(\d{2})", s)
+    if iso:
+        try:
+            posted = dt.date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+            return float(max(0, (dt.date.today() - posted).days))
+        except ValueError:
+            return None
     m = re.match(r"\s*(\d+)\s*(h|hr|hrs|hours?|d|days?|w|wks?|weeks?|mo|mon|months?|y|yrs?|years?)?",
                  s.strip().lower())
     if not m:
@@ -94,32 +102,61 @@ def _cell(cell: str):
 
 # --- GitHub listing repos -----------------------------------------------------------
 
+_CELL_SPLIT = re.compile(r"(?<!\\)\|")  # "\|" inside a cell is a literal pipe (Jobbie)
+
+
+def _header_cols(cells: list[str]) -> dict:
+    """Column indexes from a header row. DereC4: Company | Role | Location | Application | Age.
+    Jobbie: Company | Role | Location | Posted | Link | Apply with Jobbie."""
+    low = [c.lower() for c in cells]
+
+    def find(*keys):
+        for i, c in enumerate(low):
+            if any(k in c for k in keys):
+                return i
+        return None
+
+    return {"company": 0 if find("company") is None else find("company"),
+            "role": 1 if find("role", "title", "position") is None else find("role", "title", "position"),
+            "location": 2 if find("location") is None else find("location"),
+            "age": find("age", "posted", "date"),
+            "link": find("link", "application", "apply")}
+
+
 def parse_markdown_table(md: str) -> list[dict]:
-    rows, prev = [], ""
+    rows, prev, cols = [], "", None
     for line in md.splitlines():
         line = line.strip()
         if not line.startswith("|"):
             continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
+        cells = [c.replace("\\|", "|").strip() for c in _CELL_SPLIT.split(line.strip("|"))]
         if not cells or all(set(c) <= set("-: ") for c in cells):
             continue
         low = " ".join(c.lower() for c in cells)
         if "company" in low and "role" in low:
+            cols = _header_cols(cells)
             continue
         if len(cells) < 3:
             continue
-        company, _ = _cell(cells[0])
+        c = cols or {"company": 0, "role": 1, "location": 2, "age": None, "link": None}
+
+        def cell(i):
+            return cells[i] if i is not None and i < len(cells) else ""
+
+        company, _ = _cell(cell(c["company"]))
         company = _strip(company)
         if company in ("", "↳"):
             company = prev
         else:
             prev = company
-        title, url = _cell(cells[1])
-        location, _ = _cell(cells[2])
-        # Some tables put the apply link in its own column.
+        title, url = _cell(cell(c["role"]))
+        location, _ = _cell(cell(c["location"]))
+        if not url and c["link"] is not None:
+            _, url = _cell(cell(c["link"]))
+        # Some header-less tables put the apply link in its own column.
         if not url and len(cells) > 3:
             _, url = _cell(cells[3])
-        age = _cell(cells[-1])[0] if len(cells) > 3 else ""
+        age = _cell(cell(c["age"]))[0] if c["age"] is not None else (_cell(cells[-1])[0] if len(cells) > 3 else "")
         if company and title:
             rows.append({"company": company, "title": _strip(title), "url": url,
                          "location": _strip(location.replace("<br>", ", ")),

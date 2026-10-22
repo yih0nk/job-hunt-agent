@@ -80,6 +80,23 @@ def test_parse_markdown_table():
     assert rows[1]["age_days"] == 14
 
 
+def test_parse_markdown_table_jobbie_layout():
+    """Jobbie (jobbie-bot/Summer-2027-Tech-Internships): ISO Posted date, link in its own
+    column, escaped pipes inside the Location cell, an extra 'Apply with Jobbie' column."""
+    import datetime as dt
+    today = dt.date.today().isoformat()
+    md = f"""| Company | Role | Location | Posted | Link | Apply with Jobbie |
+|---|---|---|---|---|:---:|
+| Cresta | Data Science Intern | Remote | {today} | [Job listing](https://job-boards.greenhouse.io/cresta/jobs/1) | <a href="https://jobbie.bot/register?job=x">apply</a> |
+| T. Y. Lin | Intern Designer | US \\| WA \\| Bellevue | 2026-01-01 | [Job listing](https://x.y/2) | <a href="#">a</a> |"""
+    rows = parse_markdown_table(md)
+    assert rows[0]["url"] == "https://job-boards.greenhouse.io/cresta/jobs/1"
+    assert rows[0]["age_days"] == 0
+    assert rows[1]["location"] == "US | WA | Bellevue"
+    assert rows[1]["age_days"] > 100
+    assert age_to_days("2026-13-40") is None
+
+
 def test_parse_html_table():
     html = ('<tr><td><a href="#">Acme</a></td><td>SWE Intern</td><td>NYC</td>'
             '<td><a href="https://simplify.jobs/x">s</a><a href="https://boards.greenhouse.io/acme/jobs/1">a</a></td><td>0d</td></tr>'

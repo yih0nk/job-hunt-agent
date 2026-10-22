@@ -44,25 +44,58 @@ def cell_parts(cell):
         return m.group(1).strip(), m.group(2).strip()
     return cell.strip(), ""
 
+ISO_DATE = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})")
+# Split a markdown table row on unescaped pipes; "\|" inside a cell is a literal pipe
+# (Jobbie writes "US \| WA \| Bellevue" locations).
+CELL_SPLIT = re.compile(r"(?<!\\)\|")
+
+def split_cells(line):
+    return [c.replace("\\|", "|").strip() for c in CELL_SPLIT.split(line.strip().strip("|"))]
+
+def header_cols(cells):
+    """Map column roles to indexes from a header row. Handles the DereC4 layout
+    (Company | Role | Location | Application | Age) and the Jobbie layout
+    (Company | Role | Location | Posted | Link | Apply with Jobbie)."""
+    low = [c.lower() for c in cells]
+    def find(*keys):
+        for i, c in enumerate(low):
+            if any(k in c for k in keys):
+                return i
+        return None
+    return {"company": find("company") if find("company") is not None else 0,
+            "role": find("role", "title", "position") if find("role", "title", "position") is not None else 1,
+            "location": find("location") if find("location") is not None else 2,
+            "age": find("age", "posted", "date"),
+            "link": find("link", "application", "apply")}
+
+DEFAULT_COLS = {"company": 0, "role": 1, "location": 2, "age": 3, "link": None}
+
 def parse_table(md):
-    """Yield dict rows from every pipe table in the markdown."""
-    rows = []
+    """Yield dict rows from every pipe table in the markdown. Header-aware: the age
+    may be a relative '3d' or an ISO 'Posted' date, and the apply link may sit in the
+    Role cell (DereC4) or in its own Link column (Jobbie)."""
+    rows, cols = [], DEFAULT_COLS
     for line in md.splitlines():
         line = line.strip()
         if not line.startswith("|"):
             continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
+        cells = split_cells(line)
         if not cells or all(set(c) <= set("-: ") for c in cells):
             continue  # separator row
         low = [c.lower() for c in cells]
         if "company" in low and "role" in " ".join(low):
+            cols = header_cols(cells)
             continue  # header row
         if len(cells) < 3:
             continue
-        company, _ = cell_parts(cells[0])
-        role_text, role_url = cell_parts(cells[1])
-        location, _ = cell_parts(cells[2])
-        age_raw, _ = cell_parts(cells[3]) if len(cells) > 3 else ("", "")
+        def cell(i):
+            return cells[i] if i is not None and i < len(cells) else ""
+        company, _ = cell_parts(cell(cols["company"]))
+        role_text, role_url = cell_parts(cell(cols["role"]))
+        location, _ = cell_parts(cell(cols["location"]))
+        age_raw, _ = cell_parts(cell(cols["age"]))
+        if not role_url and cols["link"] is not None:
+            _, role_url = cell_parts(cell(cols["link"]))
         if not (company and role_text):
             continue
         rows.append({"company": company, "role": role_text, "url": role_url,
@@ -74,6 +107,13 @@ def age_to_days(s):
     """Parse the listing 'Age' cell ('0d','3d','2w','1mo','1h','1y') to days. None if unknown."""
     if not s:
         return None
+    iso = ISO_DATE.match(s)
+    if iso:  # an ISO "Posted" date (Jobbie): exact age in days, never negative
+        try:
+            posted = dt.date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+            return float(max(0, (dt.date.today() - posted).days))
+        except ValueError:
+            return None
     m = re.match(r"\s*(\d+)\s*(h|hr|hrs|hour|hours|d|day|days|w|wk|week|weeks|mo|mon|month|months|y|yr|year|years)?",
                  s.strip().lower())
     if not m:

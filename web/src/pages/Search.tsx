@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, uid, type Level, type Preferences, type Preset, type Source, type SourceKind } from '../api'
+import { api, uid, type Detected, type Level, type Preferences, type Preset, type Source, type SourceKind } from '../api'
 import { ErrorBox, Field, Spinner, TagInput } from '../ui'
 
 const LEVELS: [Level, string][] = [
@@ -70,7 +70,7 @@ export function SourceList({ prefs, presets, onChange }: {
   const [kind, setKind] = useState<SourceKind>('greenhouse')
   const [value, setValue] = useState('')
   const [paste, setPaste] = useState('')
-  const [detected, setDetected] = useState<Source | null>(null)
+  const [detected, setDetected] = useState<Detected | null>(null)
   const [detecting, setDetecting] = useState(false)
   const [detectError, setDetectError] = useState<string | null>(null)
   const setSources = (s: Source[]) => onChange({ ...prefs, sources: s })
@@ -87,7 +87,9 @@ export function SourceList({ prefs, presets, onChange }: {
   }
   const confirmDetected = () => {
     if (!detected) return
-    setSources([...prefs.sources, { ...detected, id: uid(), enabled: true }])
+    const { count: _c, probe_error: _e, ...src } = detected
+    void _c; void _e
+    setSources([...prefs.sources, { ...src, id: uid(), enabled: true }])
     setDetected(null); setPaste('')
   }
   const add = () => {
@@ -144,9 +146,12 @@ export function SourceList({ prefs, presets, onChange }: {
         </div>
         {detected && (
           <div className="row" style={{ marginTop: 8 }}>
-            <span className="ok" style={{ padding: '6px 10px' }}>
+            <span className={detected.probe_error || detected.count === 0 ? 'note' : 'ok'} style={{ padding: '6px 10px' }}>
               Detected <b>{detected.name}</b> · {KIND_LABEL[detected.kind]}
               <span className="muted small"> {detected.board || detected.repo || detected.url}</span>
+              {detected.count != null && <> · <b>{detected.count.toLocaleString()}</b> open role{detected.count === 1 ? '' : 's'}</>}
+              {detected.count === 0 && <span className="small"> — double-check the board id</span>}
+              {detected.probe_error && <span className="small"> — {detected.probe_error}</span>}
             </span>
             {already(detected)
               ? <span className="small muted">Already in your sources.</span>

@@ -91,6 +91,7 @@ export type AppState = {
   progress: Progress; data_dir: string
 }
 export type Preset = Source & { for: Level[] }
+export type Detected = Source & { count: number | null; probe_error: string }
 export type TrackerRow = {
   company: string; title: string; location: string; url: string; status: Status; raw_status: string
   applied_at: number | null; action: 'new' | 'update' | 'same' | 'keep'
@@ -140,7 +141,7 @@ export const api = {
   prefs: () => req<Preferences>('GET', '/api/preferences'),
   savePrefs: (p: Preferences) => req<Preferences>('PUT', '/api/preferences', p),
   presets: () => req<Preset[]>('GET', '/api/presets'),
-  detectSource: (text: string) => req<Source>('POST', '/api/sources/detect', { text }),
+  detectSource: (text: string) => req<Detected>('POST', '/api/sources/detect', { text }),
   importTracker: (f: File) => {
     const fd = new FormData()
     fd.append('file', f)

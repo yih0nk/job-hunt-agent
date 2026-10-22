@@ -22,8 +22,20 @@ def fetch(url: str, timeout: int = 30) -> str:
         return r.read().decode("utf-8", "replace")
 
 
+def _host(url: str) -> str:
+    return re.sub(r"^https?://", "", url).split("/")[0]
+
+
+def _json(text: str, url: str):
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise ValueError(f"{_host(url)} returned a web page instead of data — the board name or site is "
+                         "probably wrong, or that careers site has moved.") from None
+
+
 def fetch_json(url: str, timeout: int = 30):
-    return json.loads(fetch(url, timeout))
+    return _json(fetch(url, timeout), url)
 
 
 def fetch_json_post(url: str, body: dict, timeout: int = 30):
@@ -32,7 +44,7 @@ def fetch_json_post(url: str, body: dict, timeout: int = 30):
                                  headers={"User-Agent": UA, "Content-Type": "application/json",
                                           "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx()) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+        return _json(r.read().decode("utf-8", "replace"), url)
 
 
 def final_url(url: str, timeout: int = 20) -> str:

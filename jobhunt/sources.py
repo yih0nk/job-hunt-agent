@@ -21,8 +21,24 @@ import html as _html
 import json
 import re
 
+import contextvars
+
 from .models import Source
 from .net import fetch, fetch_json, fetch_json_post, html_to_text
+
+# Set by probe_source(): {"pages": max pages to read, "total": filled in by paginated fetchers}
+_probe: contextvars.ContextVar[dict | None] = contextvars.ContextVar("probe", default=None)
+
+
+def _note_total(n) -> None:
+    p = _probe.get()
+    if p is not None and n is not None:
+        p["total"] = int(n)
+
+
+def _page_capped(pages_read: int) -> bool:
+    p = _probe.get()
+    return p is not None and pages_read >= p.get("pages", 1)
 
 # --- shared -------------------------------------------------------------------------
 
@@ -50,10 +66,16 @@ def age_to_days(s: str | None):
 
 
 def days_since(iso: str | None):
+    """ISO 8601, plus the near-ISO shapes boards actually emit: '2026-09-16 12:36:47 UTC',
+    '2026-09-16 12:36:47', a trailing 'Z'. None if unparseable."""
     if not iso:
         return None
+    s = iso.strip()
+    if s.endswith(" UTC"):
+        s = s[:-4] + "+00:00"
+    s = re.sub(r"^(\d{4}-\d{2}-\d{2}) (\d)", r"\1T\2", s)
     try:
-        d = dt.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
         if d.tzinfo is None:
             d = d.replace(tzinfo=dt.timezone.utc)
         return max(0.0, (dt.datetime.now(dt.timezone.utc) - d).total_seconds() / 86400)
@@ -244,27 +266,33 @@ def fetch_workday(src: Source) -> list[dict]:
     tenant, wd, site = _workday_parts(src.board)
     host = f"https://{tenant}.{wd}.myworkdayjobs.com"
     company = src.name or _title_from_slug(tenant)
-    rows, offset, limit = [], 0, 20
+    rows, offset, limit, pages = [], 0, 20, 0
     while True:
         data = fetch_json_post(f"{host}/wday/cxs/{tenant}/{site}/jobs",
                                {"appliedFacets": {}, "limit": limit, "offset": offset, "searchText": src.term or ""})
+        if "jobPostings" not in data:
+            raise ValueError(f"{tenant}.{wd}.myworkdayjobs.com/{site} isn't a job site (Workday returned no postings list).")
         posts = data.get("jobPostings") or []
+        pages += 1
+        _note_total(data.get("total"))
         for j in posts:
             path = j.get("externalPath", "")
             rows.append({"company": company, "title": j.get("title", ""), "location": j.get("locationsText", ""),
                          "url": f"{host}/{site}{path}" if path else "", "age_days": workday_age(j.get("postedOn"))})
         offset += limit
-        if not posts or offset >= (data.get("total") or 0) or offset >= 2000:
+        if not posts or offset >= (data.get("total") or 0) or offset >= 2000 or _page_capped(pages):
             break
     return rows
 
 
 def fetch_smartrecruiters(src: Source) -> list[dict]:
     company = src.name or _title_from_slug(src.board)
-    rows, offset = [], 0
+    rows, offset, pages = [], 0, 0
     while True:
         data = fetch_json(f"https://api.smartrecruiters.com/v1/companies/{src.board}/postings?limit=100&offset={offset}")
         items = data.get("content") or []
+        pages += 1
+        _note_total(data.get("totalFound"))
         for j in items:
             loc = j.get("location") or {}
             place = ", ".join(filter(None, [loc.get("city"), loc.get("region"), loc.get("country")]))
@@ -274,7 +302,7 @@ def fetch_smartrecruiters(src: Source) -> list[dict]:
                          "location": place, "url": f"https://jobs.smartrecruiters.com/{src.board}/{j.get('id')}",
                          "age_days": days_since(j.get("releasedDate"))})
         offset += 100
-        if not items or offset >= (data.get("totalFound") or 0) or offset >= 2000:
+        if not items or offset >= (data.get("totalFound") or 0) or offset >= 2000 or _page_capped(pages):
             break
     return rows
 
@@ -305,7 +333,7 @@ def fetch_bamboohr(src: Source) -> list[dict]:
     company = src.name or _title_from_slug(src.board)
     rows = []
     for j in data.get("result") or []:
-        place = _place(j.get("location"), "city", "state", "country")
+        place = _place(j.get("location"), "city", "state", "country") or str(j.get("atsLocation") or "")
         if j.get("isRemote"):
             place = f"{place} (Remote)".strip()
         rows.append({"company": company, "title": j.get("jobOpeningName", ""), "location": place,
@@ -457,6 +485,18 @@ def fetch_source(src: Source) -> list[dict]:
     return rows
 
 
+def probe_source(src: Source, pages: int = 1) -> int:
+    """Live check of a board at add-time: how many open postings it has. Paginated kinds read
+    one page and report the API's total. Raises with a readable message if the board is wrong."""
+    token = _probe.set({"pages": pages})
+    try:
+        n = len(fetch_source(src))
+        total = (_probe.get() or {}).get("total")
+        return max(n, total) if total is not None else n
+    finally:
+        _probe.reset(token)
+
+
 # --- ATS auto-detect ------------------------------------------------------------------
 # Paste any careers URL -> the right Source. URL shapes first; for a custom careers site,
 # one page fetch looks for an embedded board, then for JobPosting JSON-LD.
@@ -511,16 +551,63 @@ def detect_source(text: str, sniff: bool = True) -> dict | None:
         return found
     if not sniff or not t.startswith("http"):
         return None
+    host = re.sub(r"^https?://(www\.)?", "", t).split("/")[0]
     try:
         page = fetch(t, timeout=20)
     except Exception:
-        return None
-    found = _match(page, skip_repo=True)
+        page = ""
+    found = _match(page, skip_repo=True) if page else None
     if found:
         return found
-    if postings_in_page(page):
-        host = re.sub(r"^https?://(www\.)?", "", t).split("/")[0]
+    if page and postings_in_page(page):
         return {"kind": "careers_page", "url": t, "name": _title_from_slug(host.split(".")[0])}
+    # JS-rendered careers pages (most big companies) carry no board link in their HTML: ask the
+    # ATS APIs directly, using the domain as the board slug (anthropic.com -> "anthropic").
+    return slug_probe(host)
+
+
+def _slug_candidates(host: str) -> list[str]:
+    from .jd import _token_candidates
+    label = host.split(".")[-2] if host.count(".") >= 1 else host
+    first = host.split(".")[0] if host.count(".") >= 2 and host.split(".")[0] not in ("www", "jobs", "careers") else label
+    seen, out = set(), []
+    for c in _token_candidates(first, label) + [label]:
+        c = c.lower().strip()
+        if c and c not in seen and len(c) > 2:
+            seen.add(c)
+            out.append(c)
+    return out[:4]
+
+
+def _probe_board(kind: str, board: str) -> bool:
+    """One cheap GET: does this board exist with at least one public posting?"""
+    try:
+        if kind == "greenhouse":
+            return bool(fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs?per_page=1", timeout=12).get("jobs"))
+        if kind == "ashby":
+            return bool(fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{board}", timeout=12).get("jobs"))
+        if kind == "lever":
+            return bool(fetch_json(f"https://api.lever.co/v0/postings/{board}?mode=json&limit=1", timeout=12))
+        if kind == "workable":
+            return bool(fetch_json(f"https://apply.workable.com/api/v1/widget/accounts/{board}", timeout=12).get("jobs"))
+        if kind == "recruitee":
+            return bool(fetch_json(f"https://{board}.recruitee.com/api/offers/", timeout=12).get("offers"))
+        if kind == "smartrecruiters":
+            return bool(fetch_json(f"https://api.smartrecruiters.com/v1/companies/{board}/postings?limit=1", timeout=12).get("totalFound"))
+    except Exception:
+        return False
+    return False
+
+
+def slug_probe(host: str) -> dict | None:
+    """Try the common ATS APIs with the domain's slug. At most ~4 slugs x 6 boards, each one GET."""
+    for slug in _slug_candidates(host):
+        for kind in ("greenhouse", "ashby", "lever", "workable", "recruitee"):
+            if _probe_board(kind, slug):
+                return {"kind": kind, "board": slug, "name": _title_from_slug(slug.split(".")[0])}
+        for cand in (slug, slug.capitalize()):
+            if _probe_board("smartrecruiters", cand):
+                return {"kind": "smartrecruiters", "board": cand, "name": _title_from_slug(cand.split(".")[0])}
     return None
 
 

@@ -29,7 +29,7 @@ from .models import TailoredResume
 from .paths import data_dir, resource_dir
 from .resume import build_data, render_pdf, render_png
 from . import tracker
-from .sources import PRESETS, detect_source
+from .sources import PRESETS, detect_source, probe_source
 from .store import STATUSES, Store
 
 TOKEN = os.environ.get("JOBHUNT_TOKEN") or secrets.token_urlsafe(24)
@@ -181,7 +181,13 @@ def sources_detect(body: dict = Body(...)):
         raise HTTPException(404, "Couldn't recognize a job board there. Supported: Greenhouse, Lever, Ashby, "
                                  "Workday, SmartRecruiters, Workable, BambooHR, Recruitee, GitHub listing repos, "
                                  "and any careers page that publishes JobPosting JSON-LD.")
-    return Source(**found, enabled=True)
+    src = Source(**found, enabled=True)
+    count, err = None, ""
+    try:
+        count = probe_source(src)
+    except Exception as e:          # a wrong/retired board: say so instead of adding a dead source
+        err = str(e)[:200]
+    return {**src.model_dump(), "count": count, "probe_error": err}
 
 
 # --- tracker import -----------------------------------------------------------------

@@ -664,3 +664,52 @@ def test_spend_cap_per_run_vs_per_day(store):
     assert Budget(store, Settings(spend_cap_usd=0.30, spend_cap_per="run"), run_started=now).ok()      # this run: $0 so far
     assert not Budget(store, Settings(spend_cap_usd=0.30, spend_cap_per="day"), run_started=now).ok()  # today: $0.40 already
     assert Budget(store, Settings(spend_cap_usd=0, spend_cap_per="day"), run_started=now).ok()         # 0 = off
+
+
+# --- sourcing hardening (from the live audit) ------------------------------------------
+
+def test_days_since_accepts_board_date_shapes():
+    from jobhunt.sources import days_since
+    assert days_since("2026-09-16 12:36:47 UTC") is not None       # Recruitee
+    assert days_since("2026-09-16 12:36:47") is not None
+    assert days_since("2026-10-10T05:03:53.783Z") is not None       # SmartRecruiters
+    assert days_since("not a date") is None and days_since("") is None
+
+
+def test_board_that_answers_html_is_a_clear_error(monkeypatch):
+    from jobhunt import net, sources
+    monkeypatch.setattr(net, "fetch", lambda url, timeout=30: "<!DOCTYPE html><html>BambooHR marketing page</html>")
+    monkeypatch.setattr(sources, "fetch_json", net.fetch_json)
+    with pytest.raises(ValueError, match="web page instead of data"):
+        sources.fetch_source(_src(kind="bamboohr", board="nope"))
+
+
+def test_workday_dead_site_is_a_clear_error(monkeypatch):
+    from jobhunt import sources
+    monkeypatch.setattr(sources, "fetch_json_post", lambda url, body: {"some": "spa shell json"})
+    with pytest.raises(ValueError, match="isn't a job site"):
+        sources.fetch_source(_src(kind="workday", board="old|wd5|RetiredSite"))
+
+
+def test_probe_source_reads_one_page_and_reports_the_total(monkeypatch):
+    from jobhunt import sources
+    calls = []
+    def post(url, body):
+        calls.append(body["offset"])
+        return {"total": 1535, "jobPostings": [{"title": f"R{i}", "externalPath": f"/job/x/R{i}", "locationsText": "SF",
+                                               "postedOn": "Posted Today"} for i in range(20)]}
+    monkeypatch.setattr(sources, "fetch_json_post", post)
+    assert sources.probe_source(_src(kind="workday", board="acme|wd5|External")) == 1535 and calls == [0]
+    assert len(sources.fetch_source(_src(kind="workday", board="acme|wd5|External"))) > 20   # no cap outside a probe
+
+
+def test_detect_probes_the_ats_by_domain_slug(monkeypatch):
+    from jobhunt import sources
+    monkeypatch.setattr(sources, "fetch", lambda url, timeout=30: "<html>react app, no board links</html>")
+    def fake_json(url, timeout=30):
+        if "greenhouse.io/v1/boards/anthropic/" in url:
+            return {"jobs": [{"id": 1}]}
+        raise ValueError("404")
+    monkeypatch.setattr(sources, "fetch_json", fake_json)
+    assert sources.detect_source("https://www.anthropic.com/careers") == {"kind": "greenhouse", "board": "anthropic", "name": "Anthropic"}
+    assert sources.detect_source("https://nothing.example/careers") is None

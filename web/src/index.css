@@ -131,6 +131,7 @@ code { background: var(--sunk); padding: 1px 5px; border: var(--hair); border-ra
 .error { background: color-mix(in srgb, var(--red) 16%, var(--panel)); border-color: color-mix(in srgb, var(--red) 45%, transparent); color: var(--text); }
 .note { background: color-mix(in srgb, var(--yellow) 22%, var(--panel)); border-color: color-mix(in srgb, var(--yellow) 60%, transparent); color: var(--text); }
 .ok { background: color-mix(in srgb, var(--mint) 24%, var(--panel)); border-color: color-mix(in srgb, var(--mint) 55%, transparent); color: var(--text); }
+.page > .error { margin-bottom: 14px; }
 .kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; background: var(--sunk);
   color: var(--muted); box-shadow: none; }
 

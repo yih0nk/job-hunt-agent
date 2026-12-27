@@ -141,8 +141,25 @@ export function JobChips({ job }: { job: Job }) {
   )
 }
 
-export function ErrorBox({ error }: { error: string | null }) {
-  return error ? <div className="error">{error}</div> : null
+/** An error that stays until the caller clears it; pass onDismiss to let the user close it. */
+export function ErrorBox({ error, onDismiss }: { error: string | null; onDismiss?: () => void }) {
+  if (!error) return null
+  return (
+    <div className="error row" role="alert">
+      <span className="grow">{error}</span>
+      {onDismiss && <button className="btn small ghost" aria-label="Dismiss error" onClick={onDismiss}>×</button>}
+    </div>
+  )
+}
+
+/** Shown in place of a spinner when a fetch fails: what failed, why, and a Retry. */
+export function LoadError({ what, error, onRetry }: { what: string; error: string; onRetry: () => void }) {
+  return (
+    <div className="error row" role="alert">
+      <span className="grow">Couldn't load {what}. {error}</span>
+      <button className="btn small" onClick={onRetry}>Retry</button>
+    </div>
+  )
 }
 
 export function Spinner() {

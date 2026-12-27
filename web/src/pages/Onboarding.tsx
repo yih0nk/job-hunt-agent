@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { api, type AppState, type Preferences, type Preset, type Profile } from '../api'
-import { ErrorBox, Spinner } from '../ui'
+import { api, type AppState, type Preferences } from '../api'
+import { ErrorBox, LoadError, Spinner } from '../ui'
+import { useLoad } from '../useLoad'
 import Logo from '../Logo'
 import { SearchForm, SourceList } from './Search'
 import { WorkAuthFields } from './Profile'
@@ -48,7 +49,10 @@ function KeyStep({ next }: { next: () => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [hasKey, setHasKey] = useState(false)
-  useEffect(() => { api.settings().then(s => { setHasKey(s.has_key); setModel(s.model) }) }, [])
+  useEffect(() => {
+    api.settings().then(s => { setHasKey(s.has_key); setModel(s.model) })
+      .catch(e => setError(`Couldn't check for a saved key. ${(e as Error).message}`))
+  }, [])
   const save = async () => {
     setBusy(true); setError(null)
     try {
@@ -73,7 +77,7 @@ function KeyStep({ next }: { next: () => void }) {
           {MODELS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
         </select>
       </label>
-      <ErrorBox error={error} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="row">
         <button className="btn primary" disabled={busy || (!key && !hasKey)} onClick={save}>
           {busy ? <><Spinner /> Checking…</> : 'Save & continue'}</button>
@@ -83,20 +87,19 @@ function KeyStep({ next }: { next: () => void }) {
 }
 
 function ResumeStep({ next, back }: { next: () => void; back: () => void }) {
-  const [profile, setProfile] = useState<Profile | null>(null)
+  const { data: profile, setData: setProfile, error: loadError, retry } = useLoad(() => api.profile().then(p => (p.name ? p : null)))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  useEffect(() => { api.profile().then(p => { if (p.name) setProfile(p) }) }, [])
 
   const upload = async (f: File | undefined) => {
     if (!f) return
     setBusy(true); setError(null)
-    try { setProfile(await api.importResume(f)) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { setProfile(await api.importResume(f)) } catch (e) { setError(`Couldn't import that resume. ${(e as Error).message}`) } finally { setBusy(false) }
   }
   const save = async () => {
     if (!profile) return
-    await api.saveProfile(profile)
-    next()
+    setError(null)
+    try { await api.saveProfile(profile); next() } catch (e) { setError(`Couldn't save your profile. ${(e as Error).message}`) }
   }
   const bullets = profile?.experience.reduce((n, e) => n + e.bullets.length, 0) ?? 0
   return (
@@ -109,7 +112,8 @@ function ResumeStep({ next, back }: { next: () => void; back: () => void }) {
         <input type="file" accept=".pdf,.txt,.md,.tex" onChange={e => upload(e.target.files?.[0])} />
         {busy ? <><Spinner /> Reading your resume…</> : profile ? 'Import a different resume' : 'Choose a PDF (or .txt / .md)'}
       </label>
-      <ErrorBox error={error} />
+      {loadError && <LoadError what="any profile you saved earlier" error={loadError} onRetry={retry} />}
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       {profile && (
         <>
           <div className="ok">Found <b>{profile.name || 'no name'}</b>, {profile.education.length} school(s),{' '}
@@ -126,13 +130,22 @@ function ResumeStep({ next, back }: { next: () => void; back: () => void }) {
 }
 
 function SearchStep({ next, back }: { next: () => void; back: () => void }) {
-  const [prefs, setPrefs] = useState<Preferences | null>(null)
-  const [presets, setPresets] = useState<Preset[]>([])
-  useEffect(() => {
-    Promise.all([api.prefs(), api.presets()]).then(([p, ps]) => { setPrefs(p); setPresets(ps) })
-  }, [])
-  if (!prefs) return <Spinner />
-  const save = async () => { await api.savePrefs(prefs); next() }
+  const { data, setData, error: loadError, retry } = useLoad(() => Promise.all([api.prefs(), api.presets()]))
+  const [error, setError] = useState<string | null>(null)
+  if (!data) {
+    return loadError ? (
+      <div className="stack">
+        <LoadError what="your search settings" error={loadError} onRetry={retry} />
+        <div><button className="btn" onClick={back}>Back</button></div>
+      </div>
+    ) : <Spinner />
+  }
+  const [prefs, presets] = data
+  const setPrefs = (p: Preferences) => setData([p, presets])
+  const save = async () => {
+    setError(null)
+    try { await api.savePrefs(prefs); next() } catch (e) { setError(`Couldn't save your search. ${(e as Error).message}`) }
+  }
   return (
     <div className="stack">
       <div className="card stack">
@@ -143,6 +156,7 @@ function SearchStep({ next, back }: { next: () => void; back: () => void }) {
         <h2>Where to look</h2>
         <SourceList prefs={prefs} presets={presets} onChange={setPrefs} />
       </div>
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="row">
         <button className="btn" onClick={back}>Back</button>
         <button className="btn primary" disabled={!prefs.sources.some(s => s.enabled)} onClick={save}>Save & continue</button>

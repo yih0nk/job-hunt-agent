@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { toBlob, toPng } from 'html-to-image'
 import { api, type Recap } from '../api'
-import { ErrorBox, Spinner } from '../ui'
+import { ErrorBox, LoadError, Spinner } from '../ui'
+import { useLoad } from '../useLoad'
 
 /** One line read off the numbers, best match first: hype when you're winning, a shove
  *  when you're slacking. "Roast me" asks Claude for a meaner one. */
@@ -29,7 +30,7 @@ function readLines(r: Recap): string[] {
 /** The shareable season card, shaped like a ticket: itemized stub, a one-line read, and the
  *  mascot. Counts only unless company names are switched on. */
 export default function RecapPage() {
-  const [r, setR] = useState<Recap | null>(null)
+  const { data: r, error: loadError, retry } = useLoad(api.recap)
   const [names, setNames] = useState(false)
   const [roast, setRoast] = useState('')
   const [pick, setPick] = useState(0)
@@ -38,7 +39,6 @@ export default function RecapPage() {
   const [error, setError] = useState<string | null>(null)
   const card = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
-  useEffect(() => { api.recap().then(setR).catch(e => setError((e as Error).message)) }, [])
 
   // Tilt the card toward the cursor and move the glare with it — CSS vars, no re-render.
   const onMove = (e: React.PointerEvent) => {
@@ -60,7 +60,7 @@ export default function RecapPage() {
     }
     stage.current?.classList.remove('is-live')
   }
-  if (!r) return <div className="page">{error ? <ErrorBox error={error} /> : <Spinner />}</div>
+  if (!r) return <div className="page">{loadError ? <LoadError what="your season recap" error={loadError} onRetry={retry} /> : <Spinner />}</div>
 
   const free = readLines(r)
   const line = roast || free[pick % free.length]
@@ -76,21 +76,27 @@ export default function RecapPage() {
     try { return await fn(c, opts) } finally { c.classList.remove('tkt-flat') }
   }
   const save = async () => {
-    const url = await snap(toPng)
-    if (typeof url !== 'string') return
-    const a = document.createElement('a')
-    a.href = url; a.download = 'job-hunt-ticket.png'; a.click()
-    setMsg('Saved job-hunt-ticket.png')
+    setError(null); setMsg(null)
+    try {
+      const url = await snap(toPng)
+      if (typeof url !== 'string') throw new Error('The image came out empty.')
+      const a = document.createElement('a')
+      a.href = url; a.download = 'job-hunt-ticket.png'; a.click()
+      setMsg('Saved job-hunt-ticket.png')
+    } catch (e) { setError(`Couldn't save the image. ${(e as Error).message}`) }
   }
   const copyImg = async () => {
-    const blob = await snap(toBlob)
-    if (!(blob instanceof Blob)) return
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
-    setMsg('Copied. Paste it into a post.')
+    setError(null); setMsg(null)
+    try {
+      const blob = await snap(toBlob)
+      if (!(blob instanceof Blob)) throw new Error('The image came out empty.')
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+      setMsg('Copied. Paste it into a post.')
+    } catch (e) { setError(`Couldn't copy the image. ${(e as Error).message}`) }
   }
   const harder = async () => {
     setBusy(true); setError(null)
-    try { setRoast((await api.roast()).roast) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { setRoast((await api.roast()).roast) } catch (e) { setError(`Couldn't get a roast. ${(e as Error).message}`) } finally { setBusy(false) }
   }
   const items: [string, number | string][] = [
     ['ROLES FOUND', r.roles_found], ['SCORED', r.scored], ['GOOD FITS', r.good_fits],
@@ -115,7 +121,7 @@ export default function RecapPage() {
         </div>
       </div>
       {msg && <div className="ok" style={{ marginBottom: 14 }}>{msg}</div>}
-      <ErrorBox error={error} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
 
       <div className="tkt-stage" ref={stage} onPointerMove={onMove} onPointerLeave={reset}>
         <div className="tkt-card" ref={card}>

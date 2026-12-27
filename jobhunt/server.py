@@ -47,7 +47,7 @@ log.info("job-hunt-agent %s started (database version %d)", __version__, store.s
 
 
 def run_due(s: Settings, last_run: Optional[dict], now: float, running: bool) -> bool:
-    if s.auto_run_hours <= 0 or not s.api_key or running:
+    if s.auto_run_hours <= 0 or llm.missing(s, "score") or running:
         return False
     return not last_run or now - last_run["started"] >= s.auto_run_hours * 3600
 
@@ -106,6 +106,13 @@ async def unreadable_doc(request: Request, e: DocError):
     return JSONResponse({"error": "unreadable_doc", "doc": e.doc, "detail": str(e)}, status_code=500)
 
 
+def _need(*kinds: str) -> None:
+    """400 unless these steps are set up: an Anthropic key for Claude steps, a model for local ones."""
+    problem = llm.missing(store.settings(), *kinds)
+    if problem:
+        raise HTTPException(400, problem)
+
+
 def _llm_errors(fn):
     try:
         return fn()
@@ -135,6 +142,8 @@ def state():
     profile, settings, prefs = docs["profile"], docs["settings"], docs["preferences"]
     return {
         "has_key": bool(settings and settings.api_key),
+        "can_score": bool(settings and not llm.missing(settings, "score")),              # true with a local model and no key
+        "can_draft": bool(settings and not llm.missing(settings, "tailor", "answers")),
         "has_profile": bool(profile and profile.name and profile.experience),
         "has_sources": bool(prefs and any(s.enabled for s in prefs.sources)),
         "counts": store.counts(),
@@ -412,8 +421,8 @@ class RunIn(BaseModel):
 
 @app.post("/api/run")
 def run(body: RunIn):
-    if body.score and not store.settings().api_key:
-        raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+    if body.score:
+        _need("score")
     started = pipeline.run_in_background(store, do_scan=body.scan, do_score=body.score)
     return {"started": started, "progress": pipeline.progress.as_dict()}
 
@@ -490,8 +499,7 @@ def refetch_descriptions():
 def rescore(body: dict = Body(...)):
     """Re-score the given roles in the background (e.g. ones first scored without a description)."""
     ids = [i for i in body.get("ids", []) if store.job(i)]
-    if not store.settings().api_key and store.settings().score_provider != "local":
-        raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+    _need("score")
     llm.preflight(store.settings(), "score")
     def work():
         for i in ids:
@@ -549,8 +557,7 @@ def draft_job(jid: str, background: bool = False):
     if not store.job(jid):
         raise HTTPException(404, "No such job")
     if background:
-        if not store.settings().api_key:
-            raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+        _need("tailor", "answers")
         llm.preflight(store.settings(), "tailor", "answers")
         return pipeline.queue_draft(store, jid)
     return _llm_errors(lambda: pipeline.draft(store, jid))

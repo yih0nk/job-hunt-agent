@@ -133,9 +133,23 @@ def preflight(settings: Settings, *kinds: str) -> None:
         check_spend(settings)
 
 
+NO_KEY = "Add your Anthropic API key in Settings first."
+NO_LOCAL_MODEL = "Pick a local model in Settings first."
+
+
+def missing(settings: Settings, *kinds: str) -> str:
+    """What must be set up before steps of these kinds can run: a key for Claude steps, a model for local ones."""
+    local = [uses_local(settings, k) for k in kinds]
+    if not all(local) and not settings.api_key:
+        return NO_KEY
+    if any(local) and not settings.local_model:
+        return NO_LOCAL_MODEL
+    return ""
+
+
 def _client(settings: Settings) -> anthropic.Anthropic:
     if not settings.api_key:
-        raise LLMError("Add your Anthropic API key in Settings first.")
+        raise LLMError(NO_KEY)
     return anthropic.Anthropic(api_key=settings.api_key, max_retries=3)
 
 
@@ -216,7 +230,7 @@ def local_models(settings: Settings) -> list[str]:
 
 def _call_local(settings: Settings, system: list[dict], content: str, out: type[T], kind: str) -> T:
     if not settings.local_model:
-        raise LLMError("Pick a local model in Settings first.")
+        raise LLMError(NO_LOCAL_MODEL)
     sys_text = "\n\n".join(b["text"] for b in system if b.get("type") == "text")
     schema = out.model_json_schema()
     messages = [{"role": "system", "content": sys_text + "\n\nReply with JSON only, matching the given schema."},

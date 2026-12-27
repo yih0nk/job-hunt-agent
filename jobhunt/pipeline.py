@@ -481,7 +481,11 @@ def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
             summary["score"] = score_new(store)
             capped = _cap_message(store) if summary["score"]["capped"] else ""
             prefs = store.preferences()
-            if prefs.auto_draft:
+            unready = llm.missing(store.settings(), "tailor", "answers")
+            if prefs.auto_draft and unready:       # e.g. scoring is local but drafting needs a key that isn't set
+                progress.errors.append(f"Auto-draft skipped: {unready}")
+                summary["drafted"] = 0
+            elif prefs.auto_draft:
                 ready = [j for j in store.jobs(["review"]) if (j["score"] or 0) >= prefs.thresholds.auto_draft]
                 progress.stage, progress.total, progress.done = "draft", len(ready), 0
                 drafted = 0

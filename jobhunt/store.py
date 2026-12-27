@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from . import keystore
 from .llm import price_known
@@ -16,7 +19,9 @@ from .models import DEFAULT_SPEND_CAP_USD, Preferences, Profile, Settings
 from .paths import db_path
 
 T = TypeVar("T", bound=BaseModel)
+log = logging.getLogger(__name__)
 
+# The first schema. Frozen: every later change is a migration below.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS docs (
   key TEXT PRIMARY KEY,
@@ -70,30 +75,109 @@ STATUSES = ["new", "scored", "review", "ineligible", "drafting", "drafted", "app
 _lock = threading.RLock()   # one connection shared across worker threads
 
 
+def _add_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    """ADD COLUMN, skipped if it is already there (databases from before versioning added some ad hoc)."""
+    if column not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+# Append only, never edit or reorder: PRAGMA user_version counts how many a database has had. Each must be safe to rerun.
+MIGRATIONS = [
+    lambda c: c.executescript(SCHEMA),
+    lambda c: _add_column(c, "jobs", "last_error", "TEXT DEFAULT ''"),
+    lambda c: _add_column(c, "jobs", "outreach", "TEXT"),                        # contacts + drafted messages (JSON)
+    lambda c: _add_column(c, "jobs", "score_attempts", "INTEGER NOT NULL DEFAULT 0"),  # failed scoring tries
+]
+BACKUPS_KEPT = 5
+
+
+class SchemaTooNewError(RuntimeError):
+    """The database was written by a newer version of the app; it is left untouched."""
+
+
+class DocError(RuntimeError):
+    """A stored document can't be read by this version of the app; the stored data is left untouched."""
+
+    def __init__(self, doc: str, problems: str):
+        self.doc = doc
+        super().__init__(f"Your saved {doc} can't be read by this version of the app ({problems}). "
+                         "Nothing was changed or deleted. Update the app, or restore a backup.")
+
+
+def parse_doc(model: type[T], data: Any, doc: str) -> T:
+    """Validate stored JSON (text or dict). Unknown fields are ignored; anything else unreadable is a DocError."""
+    try:
+        return model.model_validate_json(data) if isinstance(data, (str, bytes)) else model.model_validate(data)
+    except ValidationError as e:
+        # Field paths and reasons only: the values are personal and never go in an error or a log.
+        problems = "; ".join(f"{'.'.join(map(str, x['loc'])) or 'document'}: {x['msg']}"
+                             for x in e.errors(include_input=False, include_url=False)[:3])
+        log.error("stored %s failed validation: %s", doc, problems)
+        raise DocError(doc, problems) from None
+
+
 class Store:
     def __init__(self, path: Optional[str] = None):
         self.path = str(path or db_path())
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA)
-        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
-        if "last_error" not in cols:   # added after v0.1
-            self.conn.execute("ALTER TABLE jobs ADD COLUMN last_error TEXT DEFAULT ''")
-        if "outreach" not in cols:     # contacts + drafted messages (JSON)
-            self.conn.execute("ALTER TABLE jobs ADD COLUMN outreach TEXT")
-        if "score_attempts" not in cols:   # failed scoring tries, so a run stops re-billing them
-            self.conn.execute("ALTER TABLE jobs ADD COLUMN score_attempts INTEGER NOT NULL DEFAULT 0")
-        self.conn.commit()
+        self._migrate()
         try:
             os.chmod(self.path, 0o600)   # personal details (and the API key if no keychain)
         except OSError:
             pass
 
+    # --- schema -----------------------------------------------------------------
+    def schema_version(self) -> int:
+        return self._q("PRAGMA user_version")[0][0]
+
+    def _migrate(self) -> None:
+        version = self.schema_version()
+        if version > len(MIGRATIONS):
+            self.conn.close()
+            raise SchemaTooNewError(
+                f"{self.path} was written by a newer version of job-hunt-agent (database version {version}; this "
+                f"version understands up to {len(MIGRATIONS)}). Nothing was changed. Update the app, or put back a "
+                f"backup from {Path(self.path).parent / 'backups'}.")
+        if version == len(MIGRATIONS):
+            return
+        if self._q("SELECT COUNT(*) FROM sqlite_master")[0][0]:
+            self._backup(version)        # an existing database: keep a copy before touching it
+        for n in range(version, len(MIGRATIONS)):
+            MIGRATIONS[n](self.conn)
+            self.conn.execute(f"PRAGMA user_version = {n + 1}")
+            self.conn.commit()
+        log.info("database schema upgraded from version %d to %d", version, len(MIGRATIONS))
+
+    def _backup(self, version: int) -> Path:
+        """Copy the whole database into backups/ next to it, then keep only the newest few."""
+        folder = Path(self.path).parent / "backups"
+        folder.mkdir(exist_ok=True)
+        dest = folder / f"jobhunt-{datetime.now():%Y%m%d-%H%M%S-%f}-v{version}.db"
+        copy = sqlite3.connect(dest)
+        try:
+            self.conn.backup(copy)
+        finally:
+            copy.close()
+        os.chmod(dest, 0o600)
+        for old in sorted(folder.glob("jobhunt-*.db"))[:-BACKUPS_KEPT]:
+            old.unlink()
+        return dest
+
     # --- documents --------------------------------------------------------------
     def get_doc(self, key: str, model: type[T]) -> T:
         rows = self._q("SELECT body FROM docs WHERE key=?", (key,))
-        row = rows[0] if rows else None
-        return model.model_validate_json(row["body"]) if row else model()
+        if not rows:
+            return model()
+        try:
+            return parse_doc(model, rows[0]["body"], key)
+        except DocError:
+            with _lock:   # keep the raw text under a second key, so saving a new doc can't lose it
+                self.conn.execute("INSERT INTO docs(key, body) VALUES(?, ?) ON CONFLICT(key) DO UPDATE "
+                                  "SET body=excluded.body WHERE body != excluded.body",
+                                  (key + ".unreadable", rows[0]["body"]))
+                self.conn.commit()
+            raise
 
     def put_doc(self, key: str, doc: BaseModel) -> None:
         with _lock:

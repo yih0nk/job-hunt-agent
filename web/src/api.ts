@@ -106,7 +106,49 @@ function token(): string {
   return meta?.content || import.meta.env.VITE_JOBHUNT_TOKEN || 'dev'
 }
 
-export class ApiError extends Error {}
+/** A failed request. status: HTTP status (0 = backend unreachable); code: server error code, e.g. "spend_cap"; detail: parsed error body. */
+export class ApiError extends Error {
+  status: number
+  code: string
+  detail: unknown
+  constructor(message: string, status = 0, code = '', detail: unknown = null) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.detail = detail
+  }
+}
+
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
+
+/** Builds the error for a non-2xx response; its message is plain enough to show as is. */
+async function failure(r: Response): Promise<ApiError> {
+  let body: unknown = null
+  try { body = await r.json() } catch { /* not json */ }
+  const top = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>
+  const d = top.detail
+  // FastAPI nests a custom error body under "detail"; accept it at the top level too.
+  const inner = (d && typeof d === 'object' && !Array.isArray(d) ? d : top) as Record<string, unknown>
+  const code = str(inner.error)
+  const invalid = Array.isArray(d) ? d.map(x => str((x as { msg?: unknown } | null)?.msg)).filter(Boolean).join('; ') : ''
+  const said = str(d) || invalid || str(inner.message) || str(inner.msg)
+  const http = `HTTP ${r.status}${r.statusText ? ` ${r.statusText}` : ''}`
+  let msg = said || `The request failed (${http}).`
+  if (r.status === 401) msg = `The app did not accept this window's session (${http}). Reload the window, or restart the app.`
+  else if (!said && code === 'spend_cap') msg = 'Your spend cap has been reached. Raise it in Settings to keep going.'
+  else if (!said && r.status >= 500) msg = `The app's backend hit an error (${http}).`
+  return new ApiError(msg, r.status, code, body)
+}
+
+async function send(path: string, init: RequestInit): Promise<Response> {
+  let r: Response
+  try { r = await fetch(path, init) } catch {
+    throw new ApiError("Can't reach the app's backend. It may have stopped: restart the app, then retry.")
+  }
+  if (!r.ok) throw await failure(r)
+  return r
+}
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, headers: { 'x-jobhunt-token': token() } }
@@ -116,17 +158,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
     init.body = JSON.stringify(body)
     ;(init.headers as Record<string, string>)['content-type'] = 'application/json'
   }
-  const r = await fetch(path, init)
-  if (!r.ok) {
-    let msg = `${r.status} ${r.statusText}`
-    try {
-      const j = await r.json()
-      if (typeof j.detail === 'string') msg = j.detail
-      else if (Array.isArray(j.detail)) msg = j.detail.map((d: { msg: string }) => d.msg).join('; ')
-    } catch { /* not json */ }
-    throw new ApiError(msg)
-  }
-  return r.json() as Promise<T>
+  return (await send(path, init)).json() as Promise<T>
 }
 
 export const api = {
@@ -149,8 +181,7 @@ export const api = {
   },
   applyTrackerImport: (rows: TrackerRow[]) => req<TrackerApplied>('POST', '/api/tracker/import/apply', { rows }),
   exportTracker: async (format: 'csv' | 'md') => {
-    const r = await fetch(`/api/tracker/export?format=${format}`, { headers: { 'x-jobhunt-token': token() } })
-    if (!r.ok) throw new ApiError(`${r.status} ${r.statusText}`)
+    const r = await send(`/api/tracker/export?format=${format}`, { headers: { 'x-jobhunt-token': token() } })
     return r.text()
   },
   settings: () => req<SettingsView>('GET', '/api/settings'),

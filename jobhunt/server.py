@@ -36,7 +36,7 @@ TOKEN = os.environ.get("JOBHUNT_TOKEN") or secrets.token_urlsafe(24)
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 
 store = Store()
-llm.usage_hook = store.log_usage
+pipeline.attach(store)
 
 
 def run_due(s: Settings, last_run: Optional[dict], now: float, running: bool) -> bool:
@@ -87,9 +87,17 @@ async def guard(request: Request, call_next):
     return await call_next(request)
 
 
+@app.exception_handler(llm.SpendCapError)
+async def spend_cap_reached(_request: Request, e: llm.SpendCapError):
+    return JSONResponse({"error": "spend_cap", "detail": str(e), "cap": e.cap, "spent": round(e.spent, 4),
+                         "per": e.per}, status_code=402)
+
+
 def _llm_errors(fn):
     try:
         return fn()
+    except llm.SpendCapError:
+        raise                     # answered as 402 by the handler above
     except llm.LLMError as e:
         raise HTTPException(400, str(e))
 
@@ -309,6 +317,7 @@ def put_settings(body: SettingsIn) -> SettingsView:
         s.local_model = body.local_model.strip()
     if body.spend_cap_usd is not None:
         s.spend_cap_usd = max(0.0, min(10000.0, float(body.spend_cap_usd)))
+        s.spend_cap_set = True       # from here on a 0 is the user's own choice: no cap
     if body.spend_cap_per in ("run", "day"):
         s.spend_cap_per = body.spend_cap_per
     store.put_settings(s)
@@ -335,7 +344,9 @@ def recap_roast():
 
 @app.get("/api/usage")
 def usage():
-    return store.usage_summary()
+    s = store.settings()
+    cap = {"usd": s.spend_cap_usd, "per": s.spend_cap_per, "spent": round(store.spent_in_window(s.spend_cap_per), 4)}
+    return {**store.usage_summary(), "cap": cap}
 
 
 @app.post("/api/settings/test")
@@ -432,10 +443,14 @@ def rescore(body: dict = Body(...)):
     ids = [i for i in body.get("ids", []) if store.job(i)]
     if not store.settings().api_key and store.settings().score_provider != "local":
         raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+    llm.preflight(store.settings(), "score")
     def work():
         for i in ids:
             try:
                 pipeline.score_one(store, i)
+            except llm.SpendCapError as e:
+                store.update_job(i, last_error=str(e))
+                break
             except Exception:
                 pass
     threading.Thread(target=work, daemon=True).start()
@@ -487,6 +502,7 @@ def draft_job(jid: str, background: bool = False):
     if background:
         if not store.settings().api_key:
             raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+        llm.preflight(store.settings(), "tailor", "answers")
         return pipeline.queue_draft(store, jid)
     return _llm_errors(lambda: pipeline.draft(store, jid))
 

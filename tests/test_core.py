@@ -12,23 +12,8 @@ from jobhunt.models import (Bullet, Entry, FitScore, Preferences, Profile, Setti
                             SkillGroup, SubScore)
 from jobhunt.resume import build_data, page_count, render_pdf
 from jobhunt.sources import age_to_days, parse_html_table, parse_markdown_table
-from jobhunt.store import Store
 
-
-@pytest.fixture
-def store(tmp_path, monkeypatch):
-    monkeypatch.setenv("JOBHUNT_HOME", str(tmp_path))
-    return Store(tmp_path / "t.db")
-
-
-@pytest.fixture
-def profile():
-    return Profile(
-        name="Alex Rivera", email="a@x.com", work_authorization="US citizen",
-        skills=[SkillGroup(name="Languages", items=["Go", "Python"])],
-        experience=[Entry(id="e1", kind="work", title="SWE Intern", org="Acme",
-                          bullets=[Bullet(id="b1", text="Cut latency 40% with a cache"),
-                                   Bullet(id="b2", text="Built a Go billing service")])])
+from fakes import fit as _fit, mock_client as _mock_client
 
 
 # --- filters ------------------------------------------------------------------------
@@ -119,24 +104,6 @@ def test_render_escapes_markup(tmp_path, profile):
 
 
 # --- LLM path (mocked transport) ----------------------------------------------------
-
-def _mock_client(payload: dict, captured: list, usage: dict | None = None):
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        body = json.loads(request.content)
-        captured.append(body)
-        return httpx2.Response(200, json={
-            "id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
-            "content": [{"type": "text", "text": json.dumps(payload)}],
-            "stop_reason": "end_turn", "stop_sequence": None,
-            "usage": usage or {"input_tokens": 10, "output_tokens": 10}})
-    return anthropic.Anthropic(api_key="test", http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)))
-
-
-def _fit(score=80, ineligible=False):
-    sub = {"score": score, "reason": "r"}
-    return {"ineligible": ineligible, "gate": "", "role_fit": sub, "skills": sub, "eligibility": sub,
-            "level": sub, "preferences": sub, "summary": "s", "missing": []}
-
 
 def test_score_request_and_weighting(monkeypatch, profile):
     captured = []

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { api, type Profile, type Tailored } from '../api'
-import { Spinner } from '../ui'
+import { api, type Tailored } from '../api'
+import { LoadError, Spinner } from '../ui'
+import { useLoad } from '../useLoad'
 
 type Tok = { w: string; kind: 'same' | 'add' | 'del' }
 
@@ -30,9 +30,8 @@ function diff(from: string, to: string): Tok[] {
 /** Every tailored bullet next to the profile line(s) it came from. Nothing on the resume
  *  can lack a source: untraceable bullets are dropped server-side before you ever see them. */
 export default function Receipts({ tailored }: { tailored: Tailored }) {
-  const [bank, setBank] = useState<Profile | null>(null)
-  useEffect(() => { api.profile().then(setBank) }, [])
-  if (!bank) return <Spinner />
+  const { data: bank, error, retry } = useLoad(api.profile)
+  if (!bank) return error ? <LoadError what="the profile lines these bullets came from" error={error} onRetry={retry} /> : <Spinner />
 
   const entries = new Map(bank.experience.map(e => [e.id, e]))
   const bullets = new Map(bank.experience.flatMap(e => e.bullets.map(b => [b.id, b.text] as const)))

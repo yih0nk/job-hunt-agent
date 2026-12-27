@@ -14,7 +14,7 @@ export default function Outreach({ job, onUpdate }: { job: Job; onUpdate: (j: Jo
   const o = busy ? null : job.outreach
   const run = async () => {
     setBusy(true); setError(null)
-    try { onUpdate(await api.outreach(job.id)) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { onUpdate(await api.outreach(job.id)) } catch (e) { setError(`Couldn't search for people. ${(e as Error).message}`) } finally { setBusy(false) }
   }
   const copyIt = (k: string, text: string) => { copy(text); setCopied(k); window.setTimeout(() => setCopied(''), 1200) }
   const first = (name: string) => name.split(' ')[0]
@@ -28,7 +28,7 @@ export default function Outreach({ job, onUpdate }: { job: Job; onUpdate: (j: Jo
         <button className="btn small pop" disabled={busy} onClick={run}>
           {busy ? <><Spinner /> Searching…</> : o ? 'Search again' : 'Find people'}</button>
       </div>
-      <ErrorBox error={error} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       {busy && <p className="small muted">Searching for the recruiter, the hiring manager, and engineers on the team. One to two minutes.</p>}
       {!o && !busy && (
         <p className="small muted">Finds up to 4 people publicly tied to this role, with where each was found, and drafts an

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { api, type Job, type Status } from './api'
 
 export function TagInput({ value, onChange, placeholder }: {
@@ -180,7 +180,7 @@ export function copy(text: string) {
 /** Single-key shortcuts, ignored while typing in a field. */
 export function useHotkeys(map: Record<string, () => void>, enabled = true) {
   const ref = useRef(map)
-  ref.current = map
+  useEffect(() => { ref.current = map })
   useEffect(() => {
     if (!enabled) return
     const onKey = (e: KeyboardEvent) => {
@@ -199,10 +199,11 @@ export function useHotkeys(map: Record<string, () => void>, enabled = true) {
 export function useToast(): [ReactNode, (msg: string) => void] {
   const [msg, setMsg] = useState<string | null>(null)
   const timer = useRef<number | undefined>(undefined)
-  const show = (m: string) => {
+  const show = useCallback((m: string) => {
     setMsg(m)
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => setMsg(null), 1800)
-  }
-  return [msg ? <div className="toast" role="status">{msg}</div> : null, show]
+  }, [])
+  const toast = msg ? <div className="toast" role="status">{msg}</div> : null
+  return [toast, show]
 }

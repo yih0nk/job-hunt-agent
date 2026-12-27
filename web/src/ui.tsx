@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { api, type Job, type Status } from './api'
+import { useCallback, useContext, useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { api, ApiError, type Job, type Status } from './api'
+import { OpenSettings } from './setup'
 
 export function TagInput({ value, onChange, placeholder }: {
   value: string[]; onChange: (v: string[]) => void; placeholder?: string
@@ -32,8 +33,14 @@ export function TagInput({ value, onChange, placeholder }: {
 }
 
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
+  // A label passes clicks to its first control; when that is a button (a tag's ×), focus the text field instead.
+  const onClick = (e: MouseEvent<HTMLLabelElement>) => {
+    if (!(e.currentTarget.control instanceof HTMLButtonElement) || (e.target as HTMLElement).closest('button')) return
+    e.preventDefault()
+    e.currentTarget.querySelector<HTMLElement>('input, textarea, select')?.focus()
+  }
   return (
-    <label className="field">
+    <label className="field" onClick={onClick}>
       {label}
       {children}
       {hint && <span className="hint small">{hint}</span>}
@@ -135,8 +142,36 @@ export function JobChips({ job }: { job: Job }) {
   )
 }
 
-export function ErrorBox({ error }: { error: string | null }) {
-  return error ? <div className="error">{error}</div> : null
+/** "Open Settings" beside a spend-cap error, where Settings can be opened. */
+export function CapLink({ error, link }: { error: unknown; link?: boolean }) {
+  const open = useContext(OpenSettings)
+  if (!open || !(error instanceof ApiError) || error.code !== 'spend_cap') return null
+  return <button className={link ? 'btn link small' : 'btn small'} onClick={open}>Open Settings</button>
+}
+
+/** An error that stays until the caller clears it; pass onDismiss to let the user close it, onRetry to offer a Retry. */
+export function ErrorBox({ error, onDismiss, onRetry }: {
+  error: string | Error | null; onDismiss?: () => void; onRetry?: () => void
+}) {
+  if (!error) return null
+  return (
+    <div className="error row" role="alert">
+      <span className="grow">{typeof error === 'string' ? error : error.message}</span>
+      <CapLink error={error} />
+      {onRetry && <button className="btn small" onClick={onRetry}>Retry</button>}
+      {onDismiss && <button className="btn small ghost" aria-label="Dismiss error" onClick={onDismiss}>×</button>}
+    </div>
+  )
+}
+
+/** Shown in place of a spinner when a fetch fails: what failed, why, and a Retry. */
+export function LoadError({ what, error, onRetry }: { what: string; error: string; onRetry: () => void }) {
+  return (
+    <div className="error row" role="alert">
+      <span className="grow">Couldn't load {what}. {error}</span>
+      <button className="btn small" onClick={onRetry}>Retry</button>
+    </div>
+  )
 }
 
 export function Spinner() {
@@ -167,14 +202,21 @@ export function money(usd: number | null | undefined): string {
   return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`
 }
 
-export function copy(text: string) {
-  void navigator.clipboard.writeText(text)
+/** A dollar amount; shown as "~$1.20" with the reason on hover when part of it is a guess. */
+export function Cost({ usd, approx }: { usd: number | null | undefined; approx?: boolean }) {
+  if (!approx) return <>{money(usd)}</>
+  return <span title="Approximate: at least one call used a model with no listed price, so it was counted at the highest listed price.">~{money(usd)}</span>
+}
+
+/** Copies text to the clipboard; resolves false when the browser refuses. */
+export async function copy(text: string): Promise<boolean> {
+  try { await navigator.clipboard.writeText(text); return true } catch { return false }
 }
 
 /** Single-key shortcuts, ignored while typing in a field. */
 export function useHotkeys(map: Record<string, () => void>, enabled = true) {
   const ref = useRef(map)
-  ref.current = map
+  useEffect(() => { ref.current = map })
   useEffect(() => {
     if (!enabled) return
     const onKey = (e: KeyboardEvent) => {
@@ -193,10 +235,11 @@ export function useHotkeys(map: Record<string, () => void>, enabled = true) {
 export function useToast(): [ReactNode, (msg: string) => void] {
   const [msg, setMsg] = useState<string | null>(null)
   const timer = useRef<number | undefined>(undefined)
-  const show = (m: string) => {
+  const show = useCallback((m: string) => {
     setMsg(m)
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => setMsg(null), 1800)
-  }
-  return [msg ? <div className="toast" role="status">{msg}</div> : null, show]
+  }, [])
+  const toast = msg ? <div className="toast" role="status">{msg}</div> : null
+  return [toast, show]
 }

@@ -47,8 +47,8 @@ catalog, with what we get through each door and where it stands in the app.
 | **Ashby** | AI/infra startups (OpenAI, Cursor, Linear) | `GET api.ashbyhq.com/posting-api/job-board/{org}` | none | ✅ | ✅ `publishedAt` | ✅ have |
 | **Workday** | Most of the Fortune 500 (Salesforce, Nvidia, airlines, banks) | `POST {tenant}.{wdN}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs` (JSON `{limit:20, offset, searchText}`), then `GET …{externalPath}` per job | none | ✅ (per-job call) | ~ `postedOn` is relative text ("Posted 3 Days Ago") | **✅ added here** |
 | **SmartRecruiters** | Mid/large (Bosch, Visa, Ubisoft, many EU) | `GET api.smartrecruiters.com/v1/companies/{id}/postings?limit=100&offset=0`, then `…/postings/{postingId}` | none | ✅ (per-job call) | ✅ `releasedDate` | **✅ added here** |
-| **Workable** | SMB, EU startups | `GET apply.workable.com/api/v1/widget/accounts/{subdomain}?details=true` | none | ✅ | ✅ `published_on` | **✅ added here** |
-| **BambooHR** | SMB | `GET {sub}.bamboohr.com/careers/list`, then `…/careers/{id}/detail` | none | ✅ (per-job call) | ~ sometimes | **✅ added here** |
+| **Workable** | SMB, EU startups | `GET apply.workable.com/api/v1/widget/accounts/{subdomain}?details=true` | none | ✅ | ✅ `published_on` | **✅ added here** (shape verified live; see audit) |
+| **BambooHR** | SMB | `GET {sub}.bamboohr.com/careers/list`, then `…/careers/{id}/detail` | none | ✅ (per-job call) | ~ sometimes | **✅ added here** (shape verified live; see audit) |
 | **Recruitee** | EU startups | `GET {slug}.recruitee.com/api/offers/` | none | ✅ | ✅ `published_at` | **✅ added here** |
 | **schema.org JSON-LD** | Any custom careers page (Google-Jobs-indexed) | `GET` the page; parse `<script type="application/ld+json">` `JobPosting` objects (incl. `@graph` and arrays) | none | ✅ `description` | ✅ `datePosted` | **✅ added here** (`careers_page`) |
 | Oracle HCM / Taleo | Big enterprise (Oracle, banks) | `GET {host}/hcmRestApi/resources/latest/recruitingCEJobRequisitions?…finder=findReqs;siteNumber={site}` (likely; verify per host) | none | ✅ | ✅ | roadmap |
@@ -82,6 +82,28 @@ The scanner's funnel (`filters.passes`) needs `title`, `location`, `age_days`; t
   it into `age_days`; "30+" becomes 31 so the age window still applies.
 
 ---
+
+### Live audit (2026-10-10)
+
+Every kind was exercised against real boards before this shipped. What that found, and what it changed:
+
+| Kind | Live result | Note |
+|---|---|---|
+| Greenhouse | ✅ Anthropic, 645 postings, full JD + dates | |
+| Ashby | ✅ OpenAI, 815 | per-job pages also carry JobPosting JSON-LD |
+| Lever | ✅ tala, 9 | `[]` means a real board with no public postings; 404 means no such board |
+| Workday | ✅ Salesforce, 1,535 | **tenants retire sites**: NVIDIA's old site now redirects to nvidia.com, Adobe's shows a Workday maintenance page, Walmart's is gone. A dead site used to crash as a JSON error; it now says so in plain English, and add-time validation catches it before the source is saved. No CSRF/cookie dance is needed. |
+| SmartRecruiters | ✅ BoschGroup 4,924 · Ubisoft2 339 | an unknown company id returns an **empty 200**, not a 404 — so the UI shows the live count and flags 0 |
+| Workable | ✅ endpoint + shape (`{name, jobs}`) | every public account probed had no open jobs that day, so job fields are verified from the API contract, not a live row |
+| BambooHR | ✅ shape (`{meta, result}`, via `auvik`) | unknown subdomains serve BambooHR's marketing homepage with a 200 — now a clear error |
+| Recruitee | ✅ shypple, 10 | **bug fixed**: `published_at` is `"2026-09-16 12:36:47 UTC"`, not ISO; dates parsed as unknown before |
+| careers_page | ⚠️ listing pages rarely inline JobPosting | per-job pages do; detect only proposes this kind when postings are actually present |
+| Curated lists / ECR | ✅ 1,910 / 1,981 | the author's real funnel: 1,910 → 131 new, no errors |
+
+Two product changes came out of it:
+
+- **Validate at add-time.** `POST /api/sources/detect` now probes the board live (one page for paginated APIs) and returns its open-posting count. "Detected BoschGroup · SmartRecruiters · 4,924 open roles" means it works; "0 open roles — double-check the board id" or a plain error means it doesn't. No dead sources get saved.
+- **Slug probing.** Big-company careers pages (anthropic.com, stripe.com, databricks.com, cursor.com) are JS-rendered and carry no board link in their HTML, so page-sniffing found nothing. Detect now asks the ATS APIs directly with the domain's slug — those four resolve to Greenhouse/Ashby in under a second.
 
 ## 3. From "a list of companies" to "every posting": the company universe
 

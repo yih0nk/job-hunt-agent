@@ -9,74 +9,147 @@ from __future__ import annotations
 import base64
 import contextvars
 import json
+import logging
+import re
 import urllib.error
-import urllib.request
 from typing import Callable, Optional, TypeVar
 
 import anthropic
 from pydantic import BaseModel, ValidationError
 
+from . import net, verify
 from .models import (AnswerSet, Entry, FitScore, Preferences, Profile, Settings,
                      SkillGroup, TailoredResume)
 
 T = TypeVar("T", bound=BaseModel)
+log = logging.getLogger(__name__)
 
 # Models that support server-side refusal fallbacks.
 _FALLBACK_MODELS = ("claude-opus-5", "claude-fable-5")
 
 # USD per million tokens: (input, output, cache read). Cache writes bill at 1.25x input.
-# Estimates for the in-app spend display; the Anthropic Console is the source of truth.
+# Estimates from platform.claude.com/docs/en/about-claude/pricing (read 2026-12-26); the Console is the source of truth.
 PRICES = {
+    "claude-fable-5-2": (8.0, 40.0, 0.20),
     "claude-fable-5-1": (10.0, 50.0, 0.25),
     "claude-fable-5": (10.0, 50.0, 1.0),
+    "claude-opus-5-6": (4.0, 20.0, 0.20),
     "claude-opus-5-5": (4.0, 20.0, 0.20),
     "claude-opus-5": (5.0, 25.0, 0.50),
     "claude-opus-4-8": (5.0, 25.0, 0.50),
+    "claude-opus-4-7": (5.0, 25.0, 0.50),
+    "claude-opus-4-6": (5.0, 25.0, 0.50),
+    "claude-opus-4-5": (5.0, 25.0, 0.50),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.10),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10),
     "claude-sonnet-5": (2.0, 10.0, 0.20),
     "claude-sonnet-4-6": (3.0, 15.0, 0.30),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
     "claude-haiku-4-5": (1.0, 5.0, 0.10),
 }
+# Models priced higher once a request's whole prompt passes a token threshold: (threshold, price).
+LONG_PROMPT_PRICES = {"claude-haiku-5-5": (100_000, (0.50, 2.50, 0.05))}
+FALLBACK_PRICE = max(PRICES.values())   # an unknown model is charged at the dearest known price, never $0
+_DATED = re.compile(r"-\d{8}$")          # claude-haiku-4-5-20251001 is priced as claude-haiku-4-5
 
 WEB_SEARCH_USD = 0.01   # $10 per 1,000 searches
 
 # Set by the app: called after every API call with (job_id, kind, model, usage, cost).
 usage_hook: Optional[Callable[[Optional[str], str, str, dict, Optional[float]], None]] = None
+# Set by the app: USD already spent in the current cap window ("day" or "run").
+spent_hook: Optional[Callable[[str], float]] = None
 # The role a call is for, so spend can be shown per role.
 current_job: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("current_job", default=None)
 
 
-def estimate_cost(model: str, u: dict) -> Optional[float]:
-    price = PRICES.get(model)
-    if not price:
-        return None
-    pin, pout, pread = price
+def price_known(model: str) -> bool:
+    """False when a cost for this model is the fallback estimate. Local models are known: $0."""
+    return model.startswith("local:") or _DATED.sub("", model) in PRICES
+
+
+def estimate_cost(model: str, u: dict) -> float:
+    model = _DATED.sub("", model)
+    pin, pout, pread = PRICES.get(model, FALLBACK_PRICE)
+    threshold, long_price = LONG_PROMPT_PRICES.get(model, (None, None))
+    if threshold and u["input_tokens"] + u["cache_write"] + u["cache_read"] > threshold:
+        pin, pout, pread = long_price
     return (u["input_tokens"] * pin + u["cache_write"] * pin * 1.25
             + u["cache_read"] * pread + u["output_tokens"] * pout) / 1e6
 
 
+def _note(kind: str, model: str, u: dict, cost: float) -> None:
+    """Log one line for a finished call, then hand its usage to the store."""
+    log.info("llm call kind=%s model=%s input=%d output=%d cache_write=%d cache_read=%d cost_usd=%.4f%s", kind, model,
+             u["input_tokens"], u["output_tokens"], u["cache_write"], u["cache_read"], cost,
+             "" if price_known(model) else " (estimate: unknown model)")
+    if usage_hook is None:
+        return
+    try:
+        usage_hook(current_job.get(), kind, model, u, cost)
+    except Exception:   # never fail a call because spend logging failed, but do say so
+        log.warning("could not record usage for a %s call", kind, exc_info=True)
+
+
 def _record(kind: str, model: str, usage) -> None:
-    if usage is None or usage_hook is None:
+    if usage is None:
         return
     u = {"input_tokens": usage.input_tokens or 0, "output_tokens": usage.output_tokens or 0,
          "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
          "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0}
     searches = getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0
-    cost = estimate_cost(model, u)
-    if cost is not None:
-        cost += searches * WEB_SEARCH_USD
-    try:
-        usage_hook(current_job.get(), kind, model, u, cost)
-    except Exception:
-        pass  # never fail a call because spend logging failed
+    _note(kind, model, u, estimate_cost(model, u) + searches * WEB_SEARCH_USD)
 
 
 class LLMError(RuntimeError):
     pass
 
 
+class BadOutputError(LLMError):
+    """The model answered (and was billed) but the reply was unusable; retrying costs again."""
+
+
+class SpendCapError(LLMError):
+    """The spend cap is reached; no paid call was made."""
+
+    def __init__(self, cap: float, spent: float, per: str):
+        self.cap, self.spent, self.per = cap, spent, per
+        super().__init__(f"You've reached your spend cap (${spent:.2f} of ${cap:.2f} per {per}). "
+                         "Raise it under Settings → Spend to keep going.")
+
+
+def check_spend(settings: Settings) -> None:
+    """The one gate every paid call passes, right before the request. A cap of 0 means no cap."""
+    cap = float(settings.spend_cap_usd or 0)
+    if cap <= 0 or spent_hook is None:
+        return
+    spent = spent_hook(settings.spend_cap_per)
+    if spent >= cap:
+        raise SpendCapError(cap, spent, settings.spend_cap_per)
+
+
+def preflight(settings: Settings, *kinds: str) -> None:
+    """Raise now if a step of these kinds could not start (used before queueing background work)."""
+    if not all(uses_local(settings, k) for k in kinds):
+        check_spend(settings)
+
+
+NO_KEY = "Add your Anthropic API key in Settings first."
+NO_LOCAL_MODEL = "Pick a local model in Settings first."
+
+
+def missing(settings: Settings, *kinds: str) -> str:
+    """What must be set up before steps of these kinds can run: a key for Claude steps, a model for local ones."""
+    local = [uses_local(settings, k) for k in kinds]
+    if not all(local) and not settings.api_key:
+        return NO_KEY
+    if any(local) and not settings.local_model:
+        return NO_LOCAL_MODEL
+    return ""
+
+
 def _client(settings: Settings) -> anthropic.Anthropic:
     if not settings.api_key:
-        raise LLMError("Add your Anthropic API key in Settings first.")
+        raise LLMError(NO_KEY)
     return anthropic.Anthropic(api_key=settings.api_key, max_retries=3)
 
 
@@ -84,7 +157,7 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
           out: type[T], kind: str, model: Optional[str] = None, max_tokens: int = 16000,
           tools: Optional[list[dict]] = None) -> T:
     model = model or settings.model
-    if _uses_local(settings, kind) and not tools and isinstance(content, str):
+    if uses_local(settings, kind) and not tools and isinstance(content, str):
         return _call_local(settings, system, content, out, kind)
     messages: list[dict] = [{"role": "user", "content": content}]
     kwargs: dict = dict(model=model, max_tokens=max_tokens, system=system, output_format=out)
@@ -98,6 +171,7 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
         kwargs["betas"] = ["server-side-fallback-2026-07-01"]
         kwargs["fallbacks"] = "default"
     for _ in range(5):  # server tools (web search) can pause a long turn; resume it
+        check_spend(settings)
         try:
             resp = _client(settings).beta.messages.parse(messages=messages, **kwargs)
         except anthropic.AuthenticationError as e:
@@ -109,16 +183,16 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
         except anthropic.APIConnectionError as e:
             raise LLMError("Could not reach the Anthropic API. Check your connection.") from e
         except ValidationError as e:  # the SDK validates the structured reply against `out`
-            raise LLMError("The model's response didn't match the expected format. Try again.") from e
+            raise BadOutputError("The model's response didn't match the expected format. Try again.") from e
         _record(kind, resp.model or model, resp.usage)
         if resp.stop_reason != "pause_turn":
             break
         messages = messages + [{"role": "assistant", "content": [
             b.model_dump(exclude_none=True, exclude={"parsed_output"}) for b in resp.content]}]
     if resp.stop_reason == "refusal":
-        raise LLMError("The model declined this request.")
+        raise BadOutputError("The model declined this request.")
     if resp.stop_reason in ("max_tokens", "pause_turn") or resp.parsed_output is None:
-        raise LLMError("The model's response was cut off or malformed. Try again.")
+        raise BadOutputError("The model's response was cut off or malformed. Try again.")
     return resp.parsed_output
 
 
@@ -130,7 +204,7 @@ LOCAL_KINDS = {"score": "score_provider", "extract": "score_provider", "roast": 
                "tailor": "draft_provider", "answers": "draft_provider"}
 
 
-def _uses_local(settings: Settings, kind: str) -> bool:
+def uses_local(settings: Settings, kind: str) -> bool:
     field = LOCAL_KINDS.get(kind)
     return bool(field and getattr(settings, field, "claude") == "local")
 
@@ -138,10 +212,12 @@ def _uses_local(settings: Settings, kind: str) -> bool:
 def _ollama(settings: Settings, path: str, body: Optional[dict] = None, timeout: int = 600) -> dict:
     url = settings.local_url.rstrip("/") + path
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+        with net.open_local(url, data, {"Content-Type": "application/json"}, timeout) as r:
+            return json.loads(net.read_body(r))
+    except net.BlockedURLError as e:
+        raise LLMError("The local model has to run on this computer. Set its address to "
+                       "http://localhost:11434 in Settings.") from e
     except urllib.error.HTTPError as e:
         raise LLMError(f"Local model error {e.code}: {e.read()[:200].decode('utf-8', 'replace')}") from e
     except (urllib.error.URLError, OSError) as e:
@@ -154,7 +230,7 @@ def local_models(settings: Settings) -> list[str]:
 
 def _call_local(settings: Settings, system: list[dict], content: str, out: type[T], kind: str) -> T:
     if not settings.local_model:
-        raise LLMError("Pick a local model in Settings first.")
+        raise LLMError(NO_LOCAL_MODEL)
     sys_text = "\n\n".join(b["text"] for b in system if b.get("type") == "text")
     schema = out.model_json_schema()
     messages = [{"role": "system", "content": sys_text + "\n\nReply with JSON only, matching the given schema."},
@@ -163,10 +239,9 @@ def _call_local(settings: Settings, system: list[dict], content: str, out: type[
     for _ in range(2):  # one retry with the validation error fed back
         r = _ollama(settings, "/api/chat", {"model": settings.local_model, "messages": messages, "format": schema,
                                             "stream": False, "options": {"temperature": 0.2, "num_ctx": 32768}})
-        if usage_hook:
-            usage_hook(current_job.get(), kind, "local:" + settings.local_model,
-                       {"input_tokens": r.get("prompt_eval_count", 0), "output_tokens": r.get("eval_count", 0),
-                        "cache_write": 0, "cache_read": 0}, 0.0)
+        _note(kind, "local:" + settings.local_model, {"input_tokens": r.get("prompt_eval_count", 0),
+                                                      "output_tokens": r.get("eval_count", 0),
+                                                      "cache_write": 0, "cache_read": 0}, 0.0)
         text = (r.get("message") or {}).get("content", "")
         try:
             return out.model_validate_json(text)
@@ -174,7 +249,7 @@ def _call_local(settings: Settings, system: list[dict], content: str, out: type[
             last_err = str(e)[:500]
             messages += [{"role": "assistant", "content": text},
                          {"role": "user", "content": f"That JSON didn't match the schema: {last_err}. Reply again with valid JSON only."}]
-    raise LLMError(f"The local model's reply didn't match the expected format. Try a larger model. ({last_err[:120]})")
+    raise BadOutputError(f"The local model's reply didn't match the expected format. Try a larger model. ({last_err[:120]})")
 
 
 def check_key(settings: Settings) -> None:
@@ -401,27 +476,9 @@ Write in candidate.voice."""
 def tailor(settings: Settings, profile: Profile, prefs: Preferences, job: dict) -> TailoredResume:
     system = [{"type": "text", "text": TAILOR_SYSTEM}, _profile_block(profile, prefs)]
     out = _call(settings, system, _job_text(job), TailoredResume, "tailor")
-    # Enforce the no-fabrication contract structurally: drop anything not traceable.
-    bank = profile.bullet_index()
-    entries = {e.id for e in profile.experience}
-    clean = []
-    for te in out.entries:
-        if te.entry_id not in entries:
-            continue
-        pairs = [(b, ids) for b, ids in zip(te.bullets, _split_ids(te.source_bullet_ids, len(te.bullets)))
-                 if ids and all(i in bank for i in ids)]
-        if pairs:
-            te.bullets = [b for b, _ in pairs]
-            te.source_bullet_ids = [",".join(ids) for _, ids in pairs]
-            clean.append(te)
-    out.entries = clean
+    out.warnings = []               # the check below is the only thing that may write these
+    verify.check(profile, out)      # no fabrication: untraceable or embellished lines never reach the page
     return out
-
-
-def _split_ids(ids: list[str], n: int) -> list[list[str]]:
-    """source_bullet_ids is one string per bullet; each may hold comma-joined ids."""
-    rows = [[x.strip() for x in s.split(",") if x.strip()] for s in ids]
-    return rows + [[]] * (n - len(rows))
 
 
 # --- Application answers ------------------------------------------------------------

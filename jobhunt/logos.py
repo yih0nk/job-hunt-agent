@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from .net import ssl_ctx
+from .net import open_url
 from .paths import data_dir
 
 MISS_TTL = 14 * 86400
@@ -63,7 +63,7 @@ def _norm(s: str) -> str:
 def _get(url: str, timeout: int = 8) -> tuple[int, bytes, str, str]:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx()) as r:
+        with open_url(req, timeout) as r:
             return r.status, r.read(2_000_000), r.headers.get("content-type", ""), r.geturl()
     except urllib.error.HTTPError as e:
         return e.code, b"", "", url

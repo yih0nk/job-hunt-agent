@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react'
-import { api, uid, type Entry, type EntryKind, type Profile } from '../api'
-import { ErrorBox, Field, ResumePreview, Spinner, TagInput } from '../ui'
+import { useState } from 'react'
+import { api, explain, uid, type ApiError, type Entry, type EntryKind, type Profile } from '../api'
+import { needsKey } from '../setup'
+import { ErrorBox, Field, LoadError, ResumePreview, Spinner, TagInput } from '../ui'
+import { useLoad } from '../useLoad'
 
 export function WorkAuthFields({ profile, onChange }: { profile: Profile; onChange: (p: Profile) => void }) {
   const set = <K extends keyof Profile>(k: K, v: Profile[K]) => onChange({ ...profile, [k]: v })
@@ -58,25 +60,25 @@ function EntryEditor({ entry, onChange, onRemove }: { entry: Entry; onChange: (e
   )
 }
 
-export default function ProfilePage() {
-  const [p, setP] = useState<Profile | null>(null)
+export default function ProfilePage({ hasKey }: { hasKey: boolean }) {
+  const { data: p, setData: setP, error: loadError, retry } = useLoad(api.profile)
   const [saved, setSaved] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | ApiError | null>(null)
   const [busy, setBusy] = useState(false)
   const [bust, setBust] = useState(0)
   const [showPdf, setShowPdf] = useState(false)
-  useEffect(() => { api.profile().then(setP) }, [])
-  if (!p) return <div className="page"><Spinner /></div>
+  if (!p) return <div className="page">{loadError ? <LoadError what="your profile" error={loadError} onRetry={retry} /> : <Spinner />}</div>
 
   const change = (np: Profile) => { setP(np); setSaved(false) }
   const set = <K extends keyof Profile>(k: K, v: Profile[K]) => change({ ...p, [k]: v })
   const save = async () => {
-    try { setP(await api.saveProfile(p)); setSaved(true); setBust(b => b + 1); setError(null) } catch (e) { setError((e as Error).message) }
+    try { setP(await api.saveProfile(p)); setSaved(true); setBust(b => b + 1); setError(null) }
+    catch (e) { setError(`Couldn't save your profile; your edits are still here. ${(e as Error).message}`) }
   }
   const reimport = async (f: File | undefined) => {
     if (!f || !confirm('Replace your experience bank with this resume? Unsaved edits are lost.')) return
-    setBusy(true)
-    try { change(await api.importResume(f)) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    setBusy(true); setError(null)
+    try { change(await api.importResume(f)) } catch (e) { setError(explain("Couldn't import that resume.", e)) } finally { setBusy(false) }
   }
 
   const linkHost = (u: string) => u.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0]
@@ -89,15 +91,17 @@ export default function ProfilePage() {
       <div className="page-head">
         <div><h1>Profile</h1><p>Your experience bank. Tailored resumes only ever draw from what's here.</p></div>
         <div className="row">
-          <label className="btn small ghost">{busy ? <Spinner /> : 'Re-import'}
-            <input type="file" accept=".pdf,.txt,.md,.tex" hidden onChange={e => reimport(e.target.files?.[0])} /></label>
+          {hasKey ? (
+            <label className="btn small ghost">{busy ? <Spinner /> : 'Re-import'}
+              <input type="file" accept=".pdf,.txt,.md,.tex" hidden onChange={e => reimport(e.target.files?.[0])} /></label>
+          ) : <button className="btn small ghost" disabled title={needsKey('import a resume file')}>Re-import</button>}
           <button className="btn small ghost" onClick={() => { setShowPdf(s => !s); setBust(b => b + 1) }}>
             {showPdf ? 'Hide preview' : 'Preview'}</button>
           {saved ? <span className="saved-note">All changes saved</span>
             : <button className="btn pop" onClick={save}>Save changes</button>}
         </div>
       </div>
-      <ErrorBox error={error} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       {showPdf && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="row" style={{ marginBottom: 10 }}><span className="muted small grow">Your whole bank in the resume

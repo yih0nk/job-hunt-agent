@@ -3,6 +3,7 @@ Secret Service on Linux). Falls back to the local database when no keychain is u
 or when JOBHUNT_KEYRING=0 (tests)."""
 from __future__ import annotations
 
+import logging
 import os
 import threading
 
@@ -11,6 +12,7 @@ USER = "anthropic-api-key"
 
 _cache: dict[str, str | None] = {}
 _lock = threading.Lock()
+log = logging.getLogger(__name__)
 
 
 def _keyring():
@@ -37,7 +39,8 @@ def get() -> str | None:
         kr = _keyring()
         try:
             val = kr.get_password(SERVICE, USER) if kr else None
-        except Exception:
+        except Exception as e:
+            log.warning("could not read the API key from the keychain (%s)", type(e).__name__)
             val = None
         _cache["key"] = val
         return val
@@ -56,7 +59,8 @@ def put(value: str) -> bool:
                 kr.delete_password(SERVICE, USER)
             except Exception:
                 pass
-    except Exception:
+    except Exception as e:
+        log.warning("could not save the API key to the keychain (%s)", type(e).__name__)
         return False
     with _lock:
         _cache["key"] = value or None

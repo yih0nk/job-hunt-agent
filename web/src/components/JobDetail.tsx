@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
-import { api, type FitScore, type Job, type Profile, type Status, type Tailored } from '../api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api, explain, type ApiError, type AppState, type FitScore, type Job, type Profile, type Status, type Tailored } from '../api'
 import Outreach from './Outreach'
 import Receipts from './Receipts'
-import { ago, Avatar, copy, ErrorBox, money, ResumePreview, Spinner, StatusPill, Sticker, useToast } from '../ui'
+import { needsModel } from '../setup'
+import { ago, Avatar, copy, Cost, ErrorBox, LoadError, ResumePreview, Spinner, StatusPill, Sticker, useToast } from '../ui'
 
 const PARTS: [keyof FitScore, string][] = [
   ['role_fit', 'Role fit'], ['skills', 'Skills'], ['eligibility', 'Eligibility'], ['level', 'Level'], ['preferences', 'Preferences'],
@@ -17,43 +18,59 @@ const MOVES: [Status, string][] = [
   ['rejected', 'Rejected'], ['archived', 'Archived'],
 ]
 
-export default function JobDetail({ id, tick = 0, onChange }: { id: string; tick?: number; onChange: () => void }) {
+export default function JobDetail({ id, tick = 0, state, onChange, onDrafted }: {
+  id: string; tick?: number; state: AppState; onChange: () => void; onDrafted?: (j: Job) => void
+}) {
   const [job, setJob] = useState<Job | null>(null)
   const [busy, setBusy] = useState<'' | 'score'>('')
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | ApiError | null>(null)   // the last failed action; stays until dismissed
+  const [loadError, setLoadError] = useState<string | null>(null)   // the last fetch of this role failed
   const [toast, showToast] = useToast()
 
-  const reload = useCallback(() => api.job(id).then(setJob).catch(e => setError((e as Error).message)), [id])
-  useEffect(() => { setJob(null); setError(null); void reload() }, [id, reload])
+  const reload = useCallback(() => api.job(id).then(j => { setJob(j); setLoadError(null) })
+    .catch(e => setLoadError((e as Error).message)), [id])
+  useEffect(() => { setJob(null); setError(null); setLoadError(null); void reload() }, [id, reload])
   useEffect(() => { if (tick) void reload() }, [tick, reload])
   // Poll while a background draft is running.
   useEffect(() => {
     if (job?.status !== 'drafting') return
     const t = window.setInterval(async () => {
-      const j = await api.job(id)
-      setJob(j)
-      if (j.status !== 'drafting') { onChange(); if (j.package) showToast('Package ready') }
+      try {
+        const j = await api.job(id)
+        setJob(j); setLoadError(null)
+        if (j.status !== 'drafting') { onChange(); if (j.package) showToast('Package ready') }
+      } catch (e) { setLoadError((e as Error).message) }
     }, 3000)
     return () => window.clearInterval(t)
   }, [job?.status, id, onChange, showToast])
+  // A late answer to a save must not replace the role now on screen.
+  const put = useCallback((j: Job) => setJob(cur => (cur?.id === j.id ? j : cur)), [])
 
-  if (!job) return <div className="detail-inner">{error ? <ErrorBox error={error} /> : <Spinner />}</div>
+  const loadFailed = loadError && <LoadError what="this role" error={loadError} onRetry={() => { setLoadError(null); void reload() }} />
+  if (!job) return <div className="detail-inner">{loadFailed || <Spinner />}</div>
 
   const score = async () => {
     setBusy('score'); setError(null)
-    try { setJob(await api.score(job.id)); onChange() } catch (e) { setError((e as Error).message) } finally { setBusy('') }
+    try { setJob(await api.score(job.id)); onChange() } catch (e) { setError(explain("Couldn't score this role.", e)) } finally { setBusy('') }
   }
   const draft = async () => {
     setError(null)
-    try { setJob(await api.draftLater(job.id)); onChange() } catch (e) { setError((e as Error).message) }
+    try {
+      const j = await api.draftLater(job.id)
+      setJob(j); onDrafted?.(j); onChange()
+    } catch (e) { setError(explain("Couldn't start drafting.", e)) }
   }
   const setStatus = async (status: Status) => {
-    setJob(await api.patchJob(job.id, { status })); onChange()
-    showToast(status === 'applied' ? 'Marked applied. Nice.' : 'Moved')
+    setError(null)
+    try {
+      setJob(await api.patchJob(job.id, { status })); onChange()
+      showToast(status === 'applied' ? 'Marked applied. Nice.' : 'Moved')
+    } catch (e) { setError(`Couldn't move this role. ${(e as Error).message}`) }
   }
   const link = job.resolved_url || job.url
   const fit = job.score_detail
   const drafting = job.status === 'drafting'
+  const off = !state.can_score && !state.can_draft ? 'scoring and drafting' : !state.can_score ? 'scoring' : !state.can_draft ? 'drafting' : ''
   const statusOptions = MOVES.some(([s]) => s === job.status) ? MOVES
     : [[job.status, CURRENT_LABEL[job.status] ?? job.status] as [Status, string], ...MOVES]
 
@@ -76,7 +93,7 @@ export default function JobDetail({ id, tick = 0, onChange }: { id: string; tick
         <div className="note small row">
           <span className="grow">This score came from the job title alone; the description couldn't be fetched at the time.
             {(job.description?.length ?? 0) > 200 ? ' It has the description now.' : ''}</span>
-          <button className="btn small" disabled={!!busy} onClick={score}>{busy === 'score' ? <Spinner /> : 'Re-score'}</button>
+          <button className="btn small" disabled={!!busy || !state.can_score} onClick={score}>{busy === 'score' ? <Spinner /> : 'Re-score'}</button>
         </div>
       )}
 
@@ -89,18 +106,20 @@ export default function JobDetail({ id, tick = 0, onChange }: { id: string; tick
         {link && <a className="btn" href={link} target="_blank" rel="noreferrer">Posting ↗</a>}
         <button className="btn" onClick={() => document.querySelector('.outreach')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
           Reach out</button>
-        <button className="btn" disabled={!!busy || drafting} onClick={score}>
+        <button className="btn" disabled={!!busy || drafting || !state.can_score} onClick={score}>
           {busy === 'score' ? <><Spinner /> Scoring…</> : fit ? 'Re-score' : 'Score fit'}</button>
-        <button className="btn pop" disabled={drafting || job.status === 'ineligible'} onClick={draft}>
+        <button className="btn pop" disabled={drafting || job.status === 'ineligible' || !state.can_draft} onClick={draft}>
           {drafting ? <><Spinner /> Drafting…</> : job.package ? 'Redraft' : 'Draft package'}</button>
       </div>
-      <ErrorBox error={error} />
-      {job.last_error && !drafting && <div className="note small">Last draft failed: {job.last_error}</div>}
+      {off && <div className="small muted">{needsModel(off)}</div>}
+      {loadFailed}
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
+      {job.last_error && !drafting && <div className="note small">Last error: {job.last_error}</div>}
 
       {job.package ? (
         <div className="pkg">
           <ResumePanel job={job} onSaved={setJob} />
-          <AnswersPanel job={job} />
+          <AnswersPanel job={job} onSaved={put} />
         </div>
       ) : (
         <div className="empty-card">
@@ -111,12 +130,12 @@ export default function JobDetail({ id, tick = 0, onChange }: { id: string; tick
             <><h2>No package yet</h2>
               <p className="muted" style={{ marginBottom: 14 }}>Draft a one-page resume tailored to this role, plus answers to its
                 application questions. Every line comes from your real experience, and nothing is submitted.</p>
-              <button className="btn pop" disabled={job.status === 'ineligible'} onClick={draft}>Draft package</button></>
+              <button className="btn pop" disabled={job.status === 'ineligible' || !state.can_draft} onClick={draft}>Draft package</button></>
           )}
         </div>
       )}
 
-      <Outreach job={job} onUpdate={setJob} />
+      <Outreach job={job} hasKey={state.has_key} onUpdate={setJob} />
 
       {fit && (
         <details className="fold" open={!job.package}>
@@ -155,8 +174,10 @@ export default function JobDetail({ id, tick = 0, onChange }: { id: string; tick
 
       <Notes job={job} />
       {!!job.cost?.total && (
-        <p className="small muted">Spent on this role: {money(job.cost.total)} (
-          {Object.entries(job.cost.by_kind).map(([k, v]) => `${COST_LABEL[k] ?? k} ${money(v)}`).join(' · ')})</p>
+        <p className="small muted">Spent on this role: <Cost usd={job.cost.total} approx={job.cost.estimated} /> (
+          {Object.entries(job.cost.by_kind).map(([k, v], i) => (
+            <span key={k}>{i > 0 && ' · '}{COST_LABEL[k] ?? k} <Cost usd={v} approx={job.cost!.estimated} /></span>))})
+          {job.cost.estimated && ' "~" marks an approximate amount: a model with no listed price was counted at the highest listed price.'}</p>
       )}
       {toast}
     </div>
@@ -171,13 +192,24 @@ function ResumePanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void }) 
   const editing = mode === 'edit'
   const [bust, setBust] = useState(pkg.created)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [bankError, setBankError] = useState<string | null>(null)
   useEffect(() => { setT(pkg.tailored); setBust(pkg.created) }, [pkg])
-  useEffect(() => { if (editing && !bank) api.profile().then(setBank) }, [editing, bank])
+  useEffect(() => {
+    if (editing && !bank && !bankError) api.profile().then(setBank, e => setBankError((e as Error).message))
+  }, [editing, bank, bankError])
   const title = (entryId: string) => bank?.experience.find(e => e.id === entryId)?.title ?? entryId
+  const changed = pkg.tailored.warnings?.length ?? 0
 
   const save = async () => {
-    setBusy(true)
-    try { const j = await api.saveTailored(job.id, t); onSaved(j); setBust(Date.now()); setMode('preview') } finally { setBusy(false) }
+    setBusy(true); setError(null)
+    try { const j = await api.saveTailored(job.id, t); onSaved(j); setBust(Date.now()); setMode('preview') }
+    catch (e) { setError(`Couldn't re-render the resume; your edits are still here. ${(e as Error).message}`) } finally { setBusy(false) }
+  }
+  const fill = async () => {
+    setBusy(true); setError(null)
+    try { const j = await api.fill(job.id); onSaved(j); setBust(Date.now()) }
+    catch (e) { setError(`Couldn't fill the page. ${(e as Error).message}`) } finally { setBusy(false) }
   }
   return (
     <div className="stack" style={{ gap: 10 }}>
@@ -186,19 +218,27 @@ function ResumePanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void }) 
         {pkg.pages > 1 ? <span className="chip red">{pkg.pages} pages</span> : <span className="chip mint">1 page</span>}
         <span className="grow" />
         <button className="btn small" disabled={busy} title="Add back unused lines from your profile until the page is full. Free, no AI call."
-          onClick={async () => { setBusy(true); try { const j = await api.fill(job.id); onSaved(j); setBust(Date.now()) } finally { setBusy(false) } }}>
+          onClick={fill}>
           {busy ? <Spinner /> : 'Fill page'}</button>
         <a className="btn small" href={api.pdfUrl(job.id, bust)} target="_blank" rel="noreferrer">PDF ↗</a>
       </div>
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="tabs" style={{ marginTop: 0 }}>
         {(['preview', 'receipts', 'edit'] as const).map(m => (
           <button key={m} className={mode === m ? 'on' : ''} onClick={() => { if (m === 'edit') setT(pkg.tailored); setMode(m) }}>
-            {m === 'preview' ? 'Preview' : m === 'receipts' ? 'Receipts' : 'Edit'}</button>
+            {m === 'preview' ? 'Preview' : m === 'receipts' ? 'Receipts' : 'Edit'}
+            {m === 'receipts' && changed > 0 && (
+              <span className="chip orange" style={{ marginLeft: 6 }}
+                title="The no-fabrication check replaced or dropped something the model wrote. Receipts lists each change.">{changed} changed by check</span>
+            )}</button>
         ))}
       </div>
       {pkg.tailored.notes.length > 0 && (
         <div className="note small">
           <ul style={{ margin: 0, paddingLeft: 18 }}>{pkg.tailored.notes.map((n, i) => <li key={i}>{n}</li>)}</ul></div>
+      )}
+      {editing && bankError && (
+        <LoadError what="your profile, so entries below show ids instead of titles" error={bankError} onRetry={() => setBankError(null)} />
       )}
       {mode === 'receipts' ? <Receipts tailored={pkg.tailored} /> : editing ? (
         <div className="card stack">
@@ -231,23 +271,62 @@ function ResumePanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void }) 
   )
 }
 
-function AnswersPanel({ job }: { job: Job }) {
+function AnswersPanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void }) {
   const pkg = job.package!
   const [answers, setAnswers] = useState(pkg.answers.answers.map(a => a.answer))
   const [savedQ, setSavedQ] = useState<Set<number>>(new Set())
   const [copied, setCopied] = useState<number | null>(null)
-  useEffect(() => { setAnswers(pkg.answers.answers.map(a => a.answer)) }, [pkg])
+  const [error, setError] = useState<string | null>(null)
+  const [saving, setSaving] = useState<'' | 'saving' | 'saved' | 'failed'>('')
+  const [saveError, setSaveError] = useState<string | null>(null)
+  // A refreshed copy from the server replaces a box's text only where that box has no unsaved edit.
+  const [seen, setSeen] = useState(pkg)
+  if (seen !== pkg) {
+    setSeen(pkg)
+    const was = seen.answers.answers, now = pkg.answers.answers
+    const same = seen.created === pkg.created && was.length === now.length && now.every((a, i) => a.question === was[i].question)
+    setAnswers(now.map((a, i) => (same && answers[i] !== was[i].answer ? answers[i] : a.answer)))
+    if (!same) { setSaving(''); setSaveError(null) }   // a new draft: the old edits belong to answers that are gone
+  }
+  // What a save needs, read when it runs: it may be queued behind another, or run as this panel closes.
+  const latest = useRef({ answers, pkg, id: job.id, onSaved })
+  useEffect(() => { latest.current = { answers, pkg, id: job.id, onSaved } })
+  const queue = useRef(Promise.resolve())
+  const save = useCallback(() => {
+    // One request at a time: each sends the whole set, so two in flight could land out of order.
+    queue.current = queue.current.then(async () => {
+      const { answers, pkg, id, onSaved } = latest.current
+      const set = pkg.answers
+      if (set.answers.every((a, i) => a.answer === answers[i])) return
+      setSaving('saving'); setSaveError(null)
+      try {
+        const j = await api.saveAnswers(id, { answers: set.answers.map((a, i) => ({ ...a, answer: answers[i] })), gaps: set.gaps })
+        if (j.package) latest.current = { ...latest.current, pkg: j.package }
+        onSaved(j); setSaving('saved')
+      } catch (e) {
+        setSaving('failed')
+        setSaveError(`Couldn't save your edits to these answers; they are still in the boxes. ${(e as Error).message}`)
+      }
+    })
+  }, [])
+  useEffect(() => save, [save])   // on leaving this role, save what a blur hasn't
+  const dirty = pkg.answers.answers.some((a, i) => a.answer !== answers[i])
   return (
     <div className="stack" style={{ gap: 10 }}>
       <div className="panel-title">
         <h2>Answers</h2>
         <span className={`chip ${pkg.questions_source === 'ats' ? 'mint' : ''}`}>
           {pkg.questions_source === 'ats' ? "posting's real questions" : 'common questions'}</span>
+        <span className="grow" />
+        <span className="saved-note" role="status">
+          {saving === 'saving' ? 'Saving…' : saving === 'failed' ? 'Edits not saved' : dirty ? 'Edits not saved yet' : saving === 'saved' ? 'Edits saved' : ''}</span>
       </div>
       {pkg.answers.gaps.length > 0 && (
         <div className="note small"><b>Only you can answer:</b>
           <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>{pkg.answers.gaps.map((g, i) => <li key={i}>{g}</li>)}</ul></div>
       )}
+      <ErrorBox error={saveError} onRetry={save} onDismiss={() => setSaveError(null)} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="card">
         {pkg.answers.answers.length === 0 && <p className="muted">No questions to answer for this posting.</p>}
         {pkg.answers.answers.map((a, i) => (
@@ -255,14 +334,18 @@ function AnswersPanel({ job }: { job: Job }) {
             <div className="row q"><span className="grow">{a.question}</span>
               {a.source === 'learned' && <span className="chip mint">saved</span>}</div>
             <textarea rows={Math.min(8, Math.max(2, Math.ceil(answers[i].length / 70)))} value={answers[i]}
-              onChange={e => { const n = [...answers]; n[i] = e.target.value; setAnswers(n) }} />
+              onChange={e => { const n = [...answers]; n[i] = e.target.value; setAnswers(n) }} onBlur={save} />
             <div className="row" style={{ marginTop: 8 }}>
-              <button className="btn small" onClick={() => { copy(answers[i]); setCopied(i); window.setTimeout(() => setCopied(null), 1200) }}>
-                {copied === i ? 'Copied' : 'Copy'}</button>
+              <button className="btn small" onClick={async () => {
+                if (await copy(answers[i])) { setCopied(i); setError(null); window.setTimeout(() => setCopied(null), 1200) }
+                else setError("Couldn't copy that answer to the clipboard. Select the text in the box and copy it by hand.")
+              }}>{copied === i ? 'Copied' : 'Copy'}</button>
               {a.source !== 'learned' && (
                 <button className="btn small ghost" disabled={savedQ.has(i)} onClick={async () => {
-                  await api.learn({ question: a.question, answer: answers[i] })
-                  setSavedQ(new Set(savedQ).add(i))
+                  try {
+                    await api.learn({ question: a.question, answer: answers[i] })
+                    setSavedQ(new Set(savedQ).add(i)); setError(null)
+                  } catch (e) { setError(`Couldn't save that answer for reuse. ${(e as Error).message}`) }
                 }}>{savedQ.has(i) ? 'Saved for reuse' : 'Save for reuse'}</button>
               )}
             </div>
@@ -275,11 +358,19 @@ function AnswersPanel({ job }: { job: Job }) {
 
 function Notes({ job }: { job: Job }) {
   const [notes, setNotes] = useState(job.notes)
+  const [error, setError] = useState<string | null>(null)
   useEffect(() => setNotes(job.notes), [job.id, job.notes])
+  const save = () => {
+    if (notes === job.notes) return
+    api.patchJob(job.id, { notes }).then(() => setError(null))
+      .catch(e => setError(`Couldn't save your notes (they are still in the box). ${(e as Error).message}`))
+  }
   return (
-    <label className="field">Notes
-      <textarea value={notes} placeholder="Referral, recruiter name, OA deadline…" onChange={e => setNotes(e.target.value)}
-        onBlur={() => notes !== job.notes && api.patchJob(job.id, { notes })} />
-    </label>
+    <>
+      <label className="field">Notes
+        <textarea value={notes} placeholder="Referral, recruiter name, OA deadline…" onChange={e => setNotes(e.target.value)} onBlur={save} />
+      </label>
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
+    </>
   )
 }

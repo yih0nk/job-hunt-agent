@@ -43,10 +43,13 @@ export type SettingsView = {
   spend_cap_usd: number; spend_cap_per: 'run' | 'day'
 }
 export type SettingsPatch = Partial<Pick<SettingsView, 'model' | 'score_model' | 'effort' | 'auto_run_hours' | 'logos' | 'score_provider' | 'draft_provider' | 'local_url' | 'local_model' | 'spend_cap_usd' | 'spend_cap_per'>> & { api_key?: string }
-export type JobCost = { total: number; by_kind: Record<string, number> }
+// estimated: some call used a model with no listed price, so its cost was counted at the highest listed price.
+export type JobCost = { total: number; by_kind: Record<string, number>; estimated: boolean }
 export type Usage = {
   today: number; last_30_days: number; all_time: number
   by_kind_30d: Record<string, { calls: number; cost: number }>
+  estimated: boolean
+  cap: { usd: number; per: 'run' | 'day'; spent: number }   // usd 0 = no cap
 }
 
 export type SubScore = { score: number; reason: string }
@@ -55,11 +58,13 @@ export type FitScore = {
   level: SubScore; preferences: SubScore; summary: string; missing: string[]; no_jd?: boolean
 }
 export type TailoredEntry = { entry_id: string; bullets: string[]; source_bullet_ids: string[] }
-export type Tailored = { headline: string; entries: TailoredEntry[]; skills: SkillGroup[]; notes: string[] }
+// warnings: what the no-fabrication check replaced or dropped; absent on packages drafted before the check existed.
+export type Tailored = { headline: string; entries: TailoredEntry[]; skills: SkillGroup[]; notes: string[]; warnings?: string[] }
 export type DraftAnswer = { question: string; answer: string; source: 'learned' | 'drafted' }
+export type AnswerSet = { answers: DraftAnswer[]; gaps: string[] }
 export type Package = {
   created: number; resolved_url: string; pdf: string; pages: number; tailored: Tailored
-  answers: { answers: DraftAnswer[]; gaps: string[] }; questions_source: 'ats' | 'generic'
+  answers: AnswerSet; questions_source: 'ats' | 'generic'
 }
 export type Status = 'new' | 'scored' | 'review' | 'ineligible' | 'drafting' | 'drafted' | 'applied'
   | 'interviewing' | 'offer' | 'rejected' | 'archived'
@@ -68,6 +73,7 @@ export type Job = {
   age_days: number | null; first_seen: number; description?: string; resolved_url: string
   status: Status; score: number | null; score_detail: FitScore | null; package: Package | null
   notes: string; applied_at: number | null; cost?: JobCost; last_error?: string; outreach?: Outreach | null
+  score_attempts: number
 }
 export type Channel = { kind: string; value: string; source: string }
 export type Contact = { name: string; role: string; why: string; source_url: string; channels: Channel[] }
@@ -80,17 +86,26 @@ export type Recap = {
   applied: number; interviews: number; offers: number; spend: number
   best: { company: string; title: string; score: number } | null; companies_applied: string[]
 }
+// capped: the spend-cap sentence, present only when the cap stopped the run.
+export type RunSummary = {
+  scan?: Record<string, unknown>; drafted?: number; capped?: string; cost?: number
+  score?: { scored: number; review: number; ineligible: number; failed: number; capped: number }
+}
 export type Progress = {
   running: boolean; stage: string; done: number; total: number; message: string
-  errors: string[]; summary: Record<string, unknown>
+  errors: string[]; summary: RunSummary
 }
+export type DocError = { doc: string; detail: string }
 export type AppState = {
   has_key: boolean; has_profile: boolean; has_sources: boolean
+  can_score: boolean; can_draft: boolean   // true with an Anthropic key, or with a local model picked for that step
   counts: Partial<Record<Status, number>>
-  last_run: { started: number; finished: number | null; summary: Record<string, unknown> | null } | null
+  last_run: { started: number; finished: number | null; summary: RunSummary | null } | null
   progress: Progress; data_dir: string
+  doc_errors: DocError[]   // saved documents this version of the app can't read; normally empty
 }
 export type Preset = Source & { for: Level[] }
+export type Detected = Source & { count: number | null; probe_error: string }
 export type TrackerRow = {
   company: string; title: string; location: string; url: string; status: Status; raw_status: string
   applied_at: number | null; action: 'new' | 'update' | 'same' | 'keep'
@@ -105,7 +120,55 @@ function token(): string {
   return meta?.content || import.meta.env.VITE_JOBHUNT_TOKEN || 'dev'
 }
 
-export class ApiError extends Error {}
+/** A failed request. status: HTTP status (0 = backend unreachable); code: server error code, e.g. "spend_cap"; detail: parsed error body. */
+export class ApiError extends Error {
+  status: number
+  code: string
+  detail: unknown
+  constructor(message: string, status = 0, code = '', detail: unknown = null) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.code = code
+    this.detail = detail
+  }
+}
+
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
+
+/** Builds the error for a non-2xx response; its message is plain enough to show as is. */
+async function failure(r: Response): Promise<ApiError> {
+  let body: unknown = null
+  try { body = await r.json() } catch { /* not json */ }
+  const top = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>
+  const d = top.detail
+  // FastAPI nests a custom error body under "detail"; accept it at the top level too.
+  const inner = (d && typeof d === 'object' && !Array.isArray(d) ? d : top) as Record<string, unknown>
+  const code = str(inner.error)
+  const invalid = Array.isArray(d) ? d.map(x => str((x as { msg?: unknown } | null)?.msg)).filter(Boolean).join('; ') : ''
+  const said = str(d) || invalid || str(inner.message) || str(inner.msg)
+  const http = `HTTP ${r.status}${r.statusText ? ` ${r.statusText}` : ''}`
+  let msg = said || `The request failed (${http}).`
+  if (r.status === 401) msg = `The app did not accept this window's session (${http}). Reload the window, or restart the app.`
+  else if (!said && code === 'spend_cap') msg = 'Your spend cap has been reached. Raise it in Settings to keep going.'
+  else if (!said && r.status >= 500) msg = `The app's backend hit an error (${http}).`
+  return new ApiError(msg, r.status, code, body)
+}
+
+/** The same failure behind a lead-in such as "Couldn't score this role.", keeping its status and code. */
+export function explain(lead: string, e: unknown): ApiError {
+  const a = e instanceof ApiError ? e : new ApiError(e instanceof Error ? e.message : String(e))
+  return new ApiError(`${lead} ${a.message}`, a.status, a.code, a.detail)
+}
+
+async function send(path: string, init: RequestInit): Promise<Response> {
+  let r: Response
+  try { r = await fetch(path, init) } catch {
+    throw new ApiError("Can't reach the app's backend. It may have stopped: restart the app, then retry.")
+  }
+  if (!r.ok) throw await failure(r)
+  return r
+}
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = { method, headers: { 'x-jobhunt-token': token() } }
@@ -115,17 +178,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
     init.body = JSON.stringify(body)
     ;(init.headers as Record<string, string>)['content-type'] = 'application/json'
   }
-  const r = await fetch(path, init)
-  if (!r.ok) {
-    let msg = `${r.status} ${r.statusText}`
-    try {
-      const j = await r.json()
-      if (typeof j.detail === 'string') msg = j.detail
-      else if (Array.isArray(j.detail)) msg = j.detail.map((d: { msg: string }) => d.msg).join('; ')
-    } catch { /* not json */ }
-    throw new ApiError(msg)
-  }
-  return r.json() as Promise<T>
+  return (await send(path, init)).json() as Promise<T>
 }
 
 export const api = {
@@ -140,7 +193,7 @@ export const api = {
   prefs: () => req<Preferences>('GET', '/api/preferences'),
   savePrefs: (p: Preferences) => req<Preferences>('PUT', '/api/preferences', p),
   presets: () => req<Preset[]>('GET', '/api/presets'),
-  detectSource: (text: string) => req<Source>('POST', '/api/sources/detect', { text }),
+  detectSource: (text: string) => req<Detected>('POST', '/api/sources/detect', { text }),
   importTracker: (f: File) => {
     const fd = new FormData()
     fd.append('file', f)
@@ -148,13 +201,13 @@ export const api = {
   },
   applyTrackerImport: (rows: TrackerRow[]) => req<TrackerApplied>('POST', '/api/tracker/import/apply', { rows }),
   exportTracker: async (format: 'csv' | 'md') => {
-    const r = await fetch(`/api/tracker/export?format=${format}`, { headers: { 'x-jobhunt-token': token() } })
-    if (!r.ok) throw new ApiError(`${r.status} ${r.statusText}`)
+    const r = await send(`/api/tracker/export?format=${format}`, { headers: { 'x-jobhunt-token': token() } })
     return r.text()
   },
   settings: () => req<SettingsView>('GET', '/api/settings'),
   saveSettings: (s: SettingsPatch) => req<SettingsView>('PUT', '/api/settings', s),
   usage: () => req<Usage>('GET', '/api/usage'),
+  diagnostics: async () => (await send('/api/diagnostics', { headers: { 'x-jobhunt-token': token() } })).text(),
   recap: () => req<Recap>('GET', '/api/recap'),
   roast: () => req<{ roast: string }>('POST', '/api/recap/roast'),
   testKey: () => req<{ ok: boolean }>('POST', '/api/settings/test'),
@@ -170,6 +223,7 @@ export const api = {
   draft: (id: string) => req<Job>('POST', `/api/jobs/${id}/draft`),
   draftLater: (id: string) => req<Job>('POST', `/api/jobs/${id}/draft?background=true`),
   saveTailored: (id: string, t: Tailored) => req<Job>('PUT', `/api/jobs/${id}/tailored`, t),
+  saveAnswers: (id: string, a: AnswerSet) => req<Job>('PUT', `/api/jobs/${id}/answers`, a),
   fill: (id: string) => req<Job>('POST', `/api/jobs/${id}/fill`),
   refetchDescriptions: () => req<{ checked: number; fixed: number; rescore: string[] }>('POST', '/api/jobs/refetch-descriptions'),
   rescore: (ids: string[]) => req<{ started: number }>('POST', '/api/jobs/rescore', { ids }),

@@ -5,22 +5,24 @@ Nothing here submits anything. A package is a PDF + drafted answers for human re
 """
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import threading
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import jd, llm
+from . import jd, llm, logs, verify
 from .filters import job_id, passes, same_position
 from .models import TailoredResume
 from .paths import packages_dir
 from .resume import build_data, page_count, render_pdf, wrapped_bullets
 from .sources import fetch_source
-from .store import Store
+from .store import Store, parse_doc
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -56,6 +58,7 @@ def scan(store: Store) -> dict:
         try:
             rows = fetch_source(src)
         except Exception as e:
+            log.warning("source failed kind=%s name=%s: %s", src.kind, src.name or src.board or src.repo, logs.brief(e))
             counts["source_errors"].append(f"{src.name or src.kind}: {e}")
             progress.errors.append(f"Source failed: {src.name or src.kind}: {e}")
             progress.done += 1
@@ -105,7 +108,8 @@ def score_one(store: Store, job_id_: str) -> dict:
         status = "review"
     else:
         status = "scored"
-    store.update_job(job["id"], score=total, score_detail={**fit.model_dump(), "no_jd": no_jd}, status=status)
+    store.update_job(job["id"], score=total, score_detail={**fit.model_dump(), "no_jd": no_jd}, status=status,
+                     score_attempts=0, last_error="")
     return store.job(job["id"])
 
 
@@ -127,57 +131,61 @@ def backfill_descriptions(store: Store) -> dict:
     return {"checked": len(todo), "fixed": fixed, "rescore": rescore}
 
 
-class Budget:
-    """Stops a run's paid steps (scoring, auto-drafting) once the spend cap is reached.
-    Per-run counts spend since this run started; per-day counts since local midnight.
-    A cap of 0 means no cap. Roles left unscored simply wait for the next run."""
-
-    def __init__(self, store: Store, settings, run_started: float):
-        self.store, self.cap = store, float(settings.spend_cap_usd or 0)
-        self.per = settings.spend_cap_per
-        self.floor = run_started if self.per == "run" else _local_midnight()
-        self.hit = False
-
-    def ok(self) -> bool:
-        if self.cap <= 0:
-            return True
-        if not self.hit and self.store.spend_since(self.floor) >= self.cap:
-            self.hit = True
-        return not self.hit
-
-    @property
-    def label(self) -> str:
-        return f"${self.cap:.2f} per {self.per}"
+MAX_SCORE_ATTEMPTS = 3   # a role whose scoring keeps failing stops being retried (and re-billed) by runs
 
 
-def _local_midnight(now: float | None = None) -> float:
-    now = time.time() if now is None else now
-    return time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+def attach(store: Store) -> None:
+    """Point the LLM layer at this store: record every call, and count spend toward the cap."""
+    llm.usage_hook = store.log_usage
+    llm.spent_hook = store.spent_in_window
 
 
-def score_new(store: Store, limit: int = 60, budget: Budget | None = None, workers: int = 4) -> dict:
-    pending = store.jobs(["new"], limit=limit)
+def _cap_message(store: Store) -> str:
+    """Why paid work is stopped right now, or "" if it is not."""
+    try:
+        llm.check_spend(store.settings())
+    except llm.SpendCapError as e:
+        return str(e)
+    return ""
+
+
+def _note_failed_score(store: Store, job: dict, err: Exception) -> None:
+    n = (job.get("score_attempts") or 0) + 1
+    msg = str(err)[:300]
+    if n >= MAX_SCORE_ATTEMPTS:
+        msg = f"Scoring failed {n} times, so automatic retries stopped: {msg} Press Score to try again."
+    store.update_job(job["id"], score_attempts=n, last_error=msg)
+
+
+def score_new(store: Store, limit: int = 60, workers: int = 4) -> dict:
+    pending = store.scorable(MAX_SCORE_ATTEMPTS, limit)
     progress.stage, progress.total, progress.done = "score", len(pending), 0
     counts = {"scored": 0, "review": 0, "ineligible": 0, "failed": 0, "capped": 0}
 
     def work(j):
-        if budget and not budget.ok():
-            counts["capped"] += 1          # stays 'new'; scored on a later run
-            progress.done += 1
-            return
         progress.message = f"Scoring {j['company']} — {j['title']}"
         try:
+            llm.preflight(store.settings(), "score")   # at the cap: skip before fetching anything
             out = score_one(store, j["id"])
             counts["scored"] += 1
             if out["status"] in counts:
                 counts[out["status"]] += 1
-        except llm.LLMError as e:
+        except llm.SpendCapError:
+            counts["capped"] += 1          # stays 'new'; scored on a later run
+        except llm.BadOutputError as e:    # billed, and likely to fail the same way again
             counts["failed"] += 1
             progress.errors.append(f"{j['company']}: {e}")
+            log.warning("scoring job %s failed: %s", j["id"], logs.brief(e))
+            _note_failed_score(store, j, e)
+        except llm.LLMError as e:          # setup or network trouble: free, so it may retry
+            counts["failed"] += 1
+            progress.errors.append(f"{j['company']}: {e}")
+            log.warning("scoring job %s failed: %s", j["id"], logs.brief(e))
         except Exception as e:
             counts["failed"] += 1
             progress.errors.append(f"{j['company']}: {e}")
-            traceback.print_exc()
+            log.exception("scoring job %s crashed", j["id"])
+            _note_failed_score(store, j, e)
         finally:
             progress.done += 1
 
@@ -364,6 +372,10 @@ def one_line_bullets(settings, profile, prefs, t: TailoredResume, pdf: Path, pag
         for key, text in new.items():
             if key in where and text.strip():
                 te, i = where[key]
+                extra = verify.new_numbers(text, [te.bullets[i]])
+                if extra:       # the shortener may cut, never add
+                    t.warnings.append(f'Kept the longer wording of a bullet: the shortened version added {", ".join(sorted(extra))}.')
+                    continue
                 te.bullets[i] = text.strip()
         pdf, pages = fit_page(profile, t, pdf)
     left = wrapped_bullets(build_data(profile, t))
@@ -376,7 +388,7 @@ def refill(store: Store, job_id_: str) -> dict:
     """Re-fit an existing package to one full page without another Claude call."""
     job = store.job(job_id_)
     pkg = job["package"]
-    t = TailoredResume.model_validate(pkg["tailored"])
+    t = parse_doc(TailoredResume, pkg["tailored"], "tailored resume")
     pdf, pages = fit_page(store.profile(), t, Path(pkg["pdf"]))
     pkg.update(tailored=t.model_dump(), pages=pages)
     store.update_job(job_id_, package=pkg)
@@ -404,6 +416,7 @@ def rerender(store: Store, job_id_: str, tailored: dict) -> dict:
     job = store.job(job_id_)
     pkg = job["package"]
     t = TailoredResume.model_validate(tailored)
+    t.warnings = pkg["tailored"].get("warnings", [])   # the check's record is not the client's to edit
     pdf = render_pdf(build_data(store.profile(), t), Path(pkg["pdf"]))
     pkg.update(tailored=t.model_dump(), pages=page_count(pdf))
     store.update_job(job_id_, package=pkg)
@@ -422,6 +435,7 @@ def _draft_loop(store: Store) -> None:
         try:
             draft(store, jid)
         except Exception as e:
+            log.warning("background draft of job %s failed: %s", jid, logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
             store.update_job(jid, status=prev, last_error=str(e)[:500])
         finally:
             _drafts.task_done()
@@ -448,41 +462,56 @@ def recover_interrupted(store: Store) -> None:
 
 # --- Full run -----------------------------------------------------------------------
 
+def _numbers(summary: dict) -> dict:
+    """A run summary reduced to counts, so it is safe to log (no company names or messages)."""
+    return {k: _numbers(v) if isinstance(v, dict) else len(v) if isinstance(v, list) else
+            v if isinstance(v, (int, float)) else bool(v) for k, v in summary.items()}
+
+
 def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
     if not _run_lock.acquire(blocking=False):
         return
     try:
         progress.running, progress.errors, progress.summary = True, [], {}
-        started = time.time()
         run_id = store.start_run()
-        budget = Budget(store, store.settings(), started)
         summary: dict = {}
         if do_scan:
             summary["scan"] = scan(store)
         if do_score:
-            summary["score"] = score_new(store, budget=budget)
+            summary["score"] = score_new(store)
+            capped = _cap_message(store) if summary["score"]["capped"] else ""
             prefs = store.preferences()
-            if prefs.auto_draft:
+            unready = llm.missing(store.settings(), "tailor", "answers")
+            if prefs.auto_draft and unready:       # e.g. scoring is local but drafting needs a key that isn't set
+                progress.errors.append(f"Auto-draft skipped: {unready}")
+                summary["drafted"] = 0
+            elif prefs.auto_draft:
                 ready = [j for j in store.jobs(["review"]) if (j["score"] or 0) >= prefs.thresholds.auto_draft]
                 progress.stage, progress.total, progress.done = "draft", len(ready), 0
                 drafted = 0
                 for j in ready:
-                    if not budget.ok():
-                        break
                     progress.message = f"Drafting {j['company']} — {j['title']}"
                     try:
+                        llm.preflight(store.settings(), "tailor", "answers")
                         draft(store, j["id"])
                         drafted += 1
+                    except llm.SpendCapError as e:
+                        capped = str(e)
+                        break
                     except Exception as e:
+                        log.warning("draft of job %s failed: %s", j["id"], logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
                         progress.errors.append(f"Draft {j['company']}: {e}")
                     progress.done += 1
                 summary["drafted"] = drafted
-            if budget.hit:
-                summary["capped"] = budget.label
-                progress.errors.append(f"Stopped at your spend cap ({budget.label}). Unscored roles wait for the "
-                                       "next run; raise the cap under Settings → Spend to continue.")
+            if capped:
+                summary["capped"] = capped
+                progress.errors.append(f"Stopped: {capped} Unscored roles wait for the next run.")
         progress.summary = summary
         store.finish_run(run_id, summary)
+        log.info("run %d finished: %s", run_id, _numbers(summary))
+    except Exception:
+        log.exception("run crashed")
+        raise
     finally:
         progress.running, progress.stage, progress.message = False, "", ""
         _run_lock.release()

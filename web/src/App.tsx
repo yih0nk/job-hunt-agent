@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type AppState } from './api'
 import Onboarding from './pages/Onboarding'
 import Inbox from './pages/Inbox'
@@ -8,7 +8,8 @@ import RecapPage from './pages/Recap'
 import ProfilePage from './pages/Profile'
 import SearchPage from './pages/Search'
 import SettingsPage from './pages/Settings'
-import { ErrorBox, money, Spinner } from './ui'
+import { ErrorBox, LoadError, money, Spinner } from './ui'
+import { needsModel, OpenSettings } from './setup'
 import Logo from './Logo'
 
 type Page = 'inbox' | 'ready' | 'review' | 'board' | 'recap' | 'profile' | 'search' | 'settings'
@@ -17,8 +18,10 @@ export default function App() {
   const [state, setState] = useState<AppState | null>(null)
   const [page, setPage] = useState<Page>('inbox')
   const [onboarding, setOnboarding] = useState<false | 'first' | 'restart'>(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)        // the state poll failing; clears when it recovers
+  const [runError, setRunError] = useState<string | null>(null)  // a run that failed to start; stays until dismissed
   const [tick, setTick] = useState(0)   // bumps when a run finishes, so lists reload
+  const loaded = useRef(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -28,6 +31,10 @@ export default function App() {
         return s
       })
       setError(null)
+      // On the first load that succeeds (it may be a retry), send an unfinished setup to onboarding.
+      // Not when a saved document is unreadable: setup would write over it.
+      if (!loaded.current && !s.doc_errors.length && (!s.can_score || !s.has_profile || !s.has_sources)) setOnboarding('first')
+      loaded.current = true
       return s
     } catch (e) {
       setError(String((e as Error).message))
@@ -35,11 +42,7 @@ export default function App() {
     }
   }, [])
 
-  useEffect(() => {
-    refresh().then(s => {
-      if (s && (!s.has_key || !s.has_profile || !s.has_sources)) setOnboarding('first')
-    })
-  }, [refresh])
+  useEffect(() => { void refresh() }, [refresh])
 
   // Poll quickly while a run is going, slowly otherwise.
   useEffect(() => {
@@ -50,29 +53,50 @@ export default function App() {
   const startRun = async () => {
     try {
       await api.run(true, true)
+      setRunError(null)
       await refresh()
     } catch (e) {
-      setError(String((e as Error).message))
+      setRunError(`Couldn't start the run. ${(e as Error).message}`)
     }
   }
 
+  const openSettings = useCallback(() => setPage('settings'), [])
+
   if (!state) {
-    return <div className="empty">{error ? <ErrorBox error={`Can't reach the local backend: ${error}`} /> : <Spinner />}</div>
+    return (
+      <div className="empty">
+        {error ? <LoadError what="the app" error={error} onRetry={() => { setError(null); void refresh() }} /> : <Spinner />}
+      </div>
+    )
   }
 
+  // Stays up for as long as a saved document can't be read.
+  const docErrors = state.doc_errors.map(d => <ErrorBox key={d.doc} error={d.detail} />)
+
   if (onboarding) {
-    return <Onboarding state={state} restart={onboarding === 'restart'} onDone={async () => { setOnboarding(false); await refresh() }}
-      onRun={startRun} />
+    return (
+      <>
+        {docErrors}
+        <Onboarding state={state} restart={onboarding === 'restart'} onDone={async () => { setOnboarding(false); await refresh() }}
+          onRun={startRun} />
+      </>
+    )
   }
 
   if (page === 'review') {
-    return <Review onChange={refresh} onExit={() => { setPage('inbox'); setTick(t => t + 1) }} />
+    return (
+      <OpenSettings.Provider value={openSettings}>
+        {docErrors}
+        <Review canDraft={state.can_draft} onChange={refresh} onExit={() => { setPage('inbox'); setTick(t => t + 1) }} />
+      </OpenSettings.Provider>
+    )
   }
 
   const c = state.counts
   const ready = (c.drafted ?? 0) + (c.drafting ?? 0)
   const tracked = (c.applied ?? 0) + (c.interviewing ?? 0) + (c.offer ?? 0)
   const p = state.progress
+  const capped = p.summary.capped ?? state.last_run?.summary?.capped
   const nav = (id: Page, label: string, count?: number) => (
     <button className={page === id ? 'on' : ''} onClick={() => setPage(id)}>
       {label}{!!count && <span className="count">{count}</span>}</button>
@@ -103,11 +127,16 @@ export default function App() {
             </>
           ) : (
             <>
-              <button className="btn primary" onClick={startRun} disabled={!state.has_key}>Find &amp; score</button>
+              <button className="btn primary" onClick={startRun} disabled={!state.can_score}>Find &amp; score</button>
+              {!state.can_score && <span className="muted">{needsModel('scoring')}</span>}
               {(c.new ?? 0) > 0 && <span className="muted">{c.new} found, not yet scored</span>}
               {state.last_run?.finished && (
                 <span className="muted">Last run {new Date(state.last_run.finished * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
-                  {typeof state.last_run.summary?.cost === 'number' && ` · ${money(state.last_run.summary.cost as number)}`}</span>
+                  {typeof state.last_run.summary?.cost === 'number' && ` · ${money(state.last_run.summary.cost)}`}</span>
+              )}
+              {capped && (
+                <div className="note">Last run stopped early. {capped}{' '}
+                  <button className="btn link small" onClick={openSettings}>Open Settings</button></div>
               )}
             </>
           )}
@@ -119,15 +148,23 @@ export default function App() {
         </div>
       </nav>
       <main className="main">
-        {error && <div style={{ padding: 12 }}><ErrorBox error={error} /></div>}
-        {(page === 'inbox' || page === 'ready') && (
-          <Inbox tick={tick} counts={c} onChange={refresh} onReview={() => setPage('review')} startTab={page === 'ready' ? 1 : 0} />
-        )}
-        {page === 'board' && <Board tick={tick} onChange={refresh} />}
-        {page === 'recap' && <RecapPage />}
-        {page === 'profile' && <ProfilePage />}
-        {page === 'search' && <SearchPage />}
-        {page === 'settings' && <SettingsPage state={state} onChange={refresh} onRerunSetup={() => setOnboarding('restart')} />}
+        <OpenSettings.Provider value={openSettings}>
+          {(error || runError || docErrors.length > 0) && (
+            <div className="stack" style={{ padding: 12, gap: 8 }}>
+              {docErrors}
+              <ErrorBox error={error} />
+              <ErrorBox error={runError} onDismiss={() => setRunError(null)} />
+            </div>
+          )}
+          {(page === 'inbox' || page === 'ready') && (
+            <Inbox tick={tick} state={state} onChange={refresh} onReview={() => setPage('review')} startTab={page === 'ready' ? 1 : 0} />
+          )}
+          {page === 'board' && <Board tick={tick} state={state} onChange={refresh} />}
+          {page === 'recap' && <RecapPage canScore={state.can_score} />}
+          {page === 'profile' && <ProfilePage hasKey={state.has_key} />}
+          {page === 'search' && <SearchPage />}
+          {page === 'settings' && <SettingsPage state={state} onChange={refresh} onRerunSetup={() => setOnboarding('restart')} />}
+        </OpenSettings.Provider>
       </main>
     </div>
   )

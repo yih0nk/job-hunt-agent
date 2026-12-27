@@ -44,25 +44,58 @@ def cell_parts(cell):
         return m.group(1).strip(), m.group(2).strip()
     return cell.strip(), ""
 
+ISO_DATE = re.compile(r"^\s*(\d{4})-(\d{2})-(\d{2})")
+# Split a markdown table row on unescaped pipes; "\|" inside a cell is a literal pipe
+# (Jobbie writes "US \| WA \| Bellevue" locations).
+CELL_SPLIT = re.compile(r"(?<!\\)\|")
+
+def split_cells(line):
+    return [c.replace("\\|", "|").strip() for c in CELL_SPLIT.split(line.strip().strip("|"))]
+
+def header_cols(cells):
+    """Map column roles to indexes from a header row. Handles the DereC4 layout
+    (Company | Role | Location | Application | Age) and the Jobbie layout
+    (Company | Role | Location | Posted | Link | Apply with Jobbie)."""
+    low = [c.lower() for c in cells]
+    def find(*keys):
+        for i, c in enumerate(low):
+            if any(k in c for k in keys):
+                return i
+        return None
+    return {"company": find("company") if find("company") is not None else 0,
+            "role": find("role", "title", "position") if find("role", "title", "position") is not None else 1,
+            "location": find("location") if find("location") is not None else 2,
+            "age": find("age", "posted", "date"),
+            "link": find("link", "application", "apply")}
+
+DEFAULT_COLS = {"company": 0, "role": 1, "location": 2, "age": 3, "link": None}
+
 def parse_table(md):
-    """Yield dict rows from every pipe table in the markdown."""
-    rows = []
+    """Yield dict rows from every pipe table in the markdown. Header-aware: the age
+    may be a relative '3d' or an ISO 'Posted' date, and the apply link may sit in the
+    Role cell (DereC4) or in its own Link column (Jobbie)."""
+    rows, cols = [], DEFAULT_COLS
     for line in md.splitlines():
         line = line.strip()
         if not line.startswith("|"):
             continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
+        cells = split_cells(line)
         if not cells or all(set(c) <= set("-: ") for c in cells):
             continue  # separator row
         low = [c.lower() for c in cells]
         if "company" in low and "role" in " ".join(low):
+            cols = header_cols(cells)
             continue  # header row
         if len(cells) < 3:
             continue
-        company, _ = cell_parts(cells[0])
-        role_text, role_url = cell_parts(cells[1])
-        location, _ = cell_parts(cells[2])
-        age_raw, _ = cell_parts(cells[3]) if len(cells) > 3 else ("", "")
+        def cell(i):
+            return cells[i] if i is not None and i < len(cells) else ""
+        company, _ = cell_parts(cell(cols["company"]))
+        role_text, role_url = cell_parts(cell(cols["role"]))
+        location, _ = cell_parts(cell(cols["location"]))
+        age_raw, _ = cell_parts(cell(cols["age"]))
+        if not role_url and cols["link"] is not None:
+            _, role_url = cell_parts(cell(cols["link"]))
         if not (company and role_text):
             continue
         rows.append({"company": company, "role": role_text, "url": role_url,
@@ -74,6 +107,13 @@ def age_to_days(s):
     """Parse the listing 'Age' cell ('0d','3d','2w','1mo','1h','1y') to days. None if unknown."""
     if not s:
         return None
+    iso = ISO_DATE.match(s)
+    if iso:  # an ISO "Posted" date (Jobbie): exact age in days, never negative
+        try:
+            posted = dt.date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+            return float(max(0, (dt.date.today() - posted).days))
+        except ValueError:
+            return None
     m = re.match(r"\s*(\d+)\s*(h|hr|hrs|hour|hours|d|day|days|w|wk|week|weeks|mo|mon|month|months|y|yr|year|years)?",
                  s.strip().lower())
     if not m:
@@ -152,10 +192,192 @@ def loc_match(loc, accept):
             return True
     return False
 
+# --- Soft filtering (2026-09-22) ----------------------------------------------
+# The scanner only drops what is OBVIOUSLY out. Anything unsure passes through to the
+# Matcher, which reads the JD and makes the call. A missed role is worse than an extra
+# row to score: on 2026-09-22 three Cisco San Jose roles ("San Jose California US", no
+# comma) were silently dropped by a location rule that was stricter than it looked.
+
+# Titles that are plainly not engineering. Only consulted when the title matched NONE
+# of the role_types, so "Software Engineer, Finance" is never dropped for "finance".
+OBVIOUS_NON_ENG = re.compile(
+    r"\b(sales|marketing|account (executive|manager)|recruit\w*|talent acquisition|"
+    r"human resources|\bhr\b|people operations|accounting|accountant|audit\w*|\btax\b|"
+    r"legal|paralegal|attorney|communications|public relations|videograph\w*|"
+    r"content (creator|writer)|copywrit\w*|editorial|journalis\w*|customer success|"
+    r"customer service|help ?desk|it support|desktop support|business analyst|"
+    r"business development|strategy|merchandis\w*|supply chain|procurement|"
+    r"mechanical|civil|chemical|manufacturing engineer|process engineer|quality engineer|"
+    r"industrial engineer|graphic design\w*|ux design\w*|ui/ux|product design\w*|"
+    r"product manag\w*|program manag\w*|project manag\w*|finance intern|"
+    r"investment banking|private equity|real estate|nurs\w*|pharmac\w*|clinical research)\b",
+    re.I)
+
+US_STATES = {  # abbreviation -> name
+    "AL": "alabama", "AK": "alaska", "AZ": "arizona", "AR": "arkansas", "CA": "california",
+    "CO": "colorado", "CT": "connecticut", "DE": "delaware", "FL": "florida", "GA": "georgia",
+    "HI": "hawaii", "ID": "idaho", "IL": "illinois", "IN": "indiana", "IA": "iowa",
+    "KS": "kansas", "KY": "kentucky", "LA": "louisiana", "ME": "maine", "MD": "maryland",
+    "MA": "massachusetts", "MI": "michigan", "MN": "minnesota", "MS": "mississippi",
+    "MO": "missouri", "MT": "montana", "NE": "nebraska", "NV": "nevada",
+    "NH": "new hampshire", "NJ": "new jersey", "NM": "new mexico", "NY": "new york",
+    "NC": "north carolina", "ND": "north dakota", "OH": "ohio", "OK": "oklahoma",
+    "OR": "oregon", "PA": "pennsylvania", "RI": "rhode island", "SC": "south carolina",
+    "SD": "south dakota", "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont",
+    "VA": "virginia", "WA": "washington", "WV": "west virginia", "WI": "wisconsin",
+    "WY": "wyoming", "DC": "district of columbia"}
+# States that contain an accepted metro (or border one): never "obviously out".
+OK_STATES = {"CA", "WA", "NY", "NJ"}
+FOREIGN = ["united kingdom", "uk", "london", "england", "ireland", "dublin", "germany",
+           "berlin", "munich", "france", "paris", "netherlands", "amsterdam", "rotterdam",
+           "switzerland", "zurich", "india", "bangalore", "bengaluru", "hyderabad", "china",
+           "shanghai", "beijing", "shenzhen", "hong kong", "singapore", "japan", "tokyo",
+           "korea", "seoul", "taiwan", "israel", "tel aviv", "australia", "sydney",
+           "brazil", "mexico", "poland", "spain", "italy", "sweden", "denmark", "finland",
+           "norway", "czech", "czechia", "prague", "costa rica", "malaysia", "penang", "romania", "portugal", "philippines", "vietnam", "uae", "dubai",
+           "belgium", "austria", "hungary", "turkey", "greece", "ukraine", "serbia", "bulgaria",
+           "croatia", "slovakia", "estonia", "lithuania", "latvia", "luxembourg", "scotland",
+           "argentina", "chile", "colombia", "peru", "new zealand", "indonesia", "thailand",
+           "qatar", "saudi arabia", "pakistan", "egypt", "south africa", "nigeria", "kenya"]
+AMBIGUOUS = re.compile(r"locations|multiple|various|several|anywhere|remote|hybrid|"
+                       r"united states|\busa?\b|north america|nationwide|tbd|flexible", re.I)
+
+def loc_obviously_out(loc, accept_canada=True, accept_all_us=False):
+    """True only when the location names places and ALL of them are outside the
+    accepted area. Empty, truncated, multi-site, or unparseable cells return False.
+    accept_all_us: every US state counts as accepted (only foreign places drop)."""
+    if not loc or not loc.strip() or AMBIGUOUS.search(loc):
+        return False
+    loc_l = loc.lower()
+    if accept_canada and re.search(r"canada|\b(on|bc|qc|ab)\b|ontario|british columbia|quebec|alberta", loc_l):
+        return False
+    found_out, found_ok = False, False
+    for ab, name in US_STATES.items():
+        if re.search(r"(?<![A-Za-z])" + ab + r"(?![A-Za-z])", loc) or name in loc_l:
+            if accept_all_us or ab in OK_STATES:
+                found_ok = True
+            else:
+                found_out = True
+    for c in FOREIGN:
+        if re.search(r"\b" + re.escape(c) + r"\b", loc_l):
+            found_out = True
+    return found_out and not found_ok
+
+# --- Location allowlist (2026-10-14) -------------------------------------------
+# Yihan: only all of CA and WA, plus the NYC, Boston, Chicago, Austin and Dallas metros.
+# US-remote and Canada still pass. A multi-city cell passes if ANY city is allowed.
+# Enabled by `locations.allowlist` in preferences.yaml (replaces accept_all_us).
+# Each metro city carries its state so "Cambridge, UK", "Arlington, VA", "Burlington, VT"
+# and "Lexington, KY" don't sneak in. A metro city named with no state at all is trusted.
+METROS = {
+    # state, cities, regexes that mean the city itself, {other state: cities}
+    "nyc": ("NY", ["new york city", "nyc", "manhattan", "brooklyn", "queens", "bronx",
+                   "staten island", "long island city"],
+            # Alone, "New York" is ambiguous with the state (upstate rows say
+            # "USA - New York - Malta"); only these spellings mean the city.
+            [r"^\s*new york\s*$", r"new york,?\s+(ny|new york)\b", r"\bny,?\s+new york\b",
+             r"new york\s*-\s*ny\b"],
+            {"NJ": ["jersey city", "hoboken", "newark", "weehawken"]}),
+    "boston": ("MA", ["boston", "cambridge", "somerville", "waltham", "burlington", "lexington",
+                      "bedford", "woburn", "needham", "newton", "quincy", "watertown", "brookline",
+                      "medford", "wakefield", "framingham", "marlborough", "westborough",
+                      "north reading", "andover", "chelmsford", "lowell", "natick", "wellesley",
+                      "dedham", "canton", "braintree", "billerica", "maynard", "acton",
+                      "boxborough", "littleton", "wilmington", "devens", "hopkinton"], [], {}),
+    "chicago": ("IL", ["chicago", "evanston", "schaumburg", "naperville", "oak brook", "deerfield",
+                       "northbrook", "skokie", "rosemont", "lincolnshire", "itasca",
+                       "downers grove", "lombard", "lake forest", "elk grove village",
+                       "hoffman estates", "arlington heights", "des plaines", "glenview",
+                       "mettawa", "oakbrook terrace", "rolling meadows", "lisle",
+                       "warrenville", "riverwoods", "northfield", "bannockburn"], [], {}),
+    "austin": ("TX", ["austin", "round rock", "cedar park", "pflugerville", "georgetown",
+                      "leander", "kyle", "san marcos"], [], {}),
+    "dallas": ("TX", ["dallas", "irving", "las colinas", "plano", "richardson", "frisco",
+                      "addison", "fort worth", "arlington", "grapevine", "coppell", "carrollton",
+                      "allen", "mckinney", "lewisville", "westlake", "farmers branch",
+                      "garland", "denton", "southlake", "roanoke"], [], {}),
+}
+# Short aliases that only ever mean an allowed place.
+ALLOWED_ALIASES = ["SF", "LA", "NYC", "DFW", "Bay Area", "Silicon Valley", "SoCal"]
+CANADA = re.compile(r"canada|\b(on|bc|qc|ab)\b|ontario|british columbia|quebec|alberta|"
+                    r"toronto|vancouver|waterloo|montreal|ottawa|calgary", re.I)
+REMOTE = re.compile(r"\bremote\b", re.I)
+# "Washington, DC" is not Washington state.
+DC = re.compile(r"washington,?\s*(d\.?\s?c\b\.?|district of columbia)|district of columbia", re.I)
+
+def states_named(loc):
+    """US state abbreviations named in a location cell."""
+    loc_l = loc.lower()
+    return {ab for ab, name in US_STATES.items()
+            if re.search(r"(?<![A-Za-z])" + ab + r"(?![A-Za-z])", loc)
+            or re.search(r"\b" + name + r"\b", loc_l)}
+
+def metro_hit(loc, states, metros=None):
+    loc_l = loc.lower()
+    for key, (st, cities, patterns, extra) in METROS.items():
+        if metros is not None and key not in metros:
+            continue
+        if any(re.search(p, loc_l) for p in patterns):
+            return True
+        for gst, gcities in [(st, cities)] + list(extra.items()):
+            for c in gcities:
+                if re.search(r"\b" + re.escape(c) + r"\b", loc_l) and (not states or gst in states):
+                    return True
+    return False
+
+# Frequent out-of-area US cities that feeds print with no state ("Muskegon", "Dayton").
+# Only consulted when the cell names no state; an unknown bare city still passes.
+OUT_CITIES = ["detroit", "atlanta", "denver", "phoenix", "houston", "san antonio", "pittsburgh",
+              "philadelphia", "minneapolis", "st. louis", "saint louis", "kansas city",
+              "columbus", "cincinnati", "cleveland", "indianapolis", "nashville", "charlotte",
+              "raleigh", "miami", "tampa", "orlando", "salt lake city", "baltimore",
+              "milwaukee", "madison", "omaha", "boise", "las vegas", "albuquerque", "tucson",
+              "huntsville", "muskegon", "schenectady", "dayton", "grand rapids", "ann arbor",
+              "rochester", "buffalo", "albany", "hartford", "reston", "herndon", "mclean",
+              "chantilly", "dearborn", "wichita", "tulsa", "oklahoma city", "louisville",
+              "memphis", "new orleans", "jacksonville", "fort lauderdale", "boca raton",
+              "evendale", "greenville", "knoxville", "lansing", "toledo", "akron", "des moines",
+              "portland", "providence", "durham", "auburn hills", "malta"]
+
+def foreign_named(loc):
+    return any(re.search(r"\b" + re.escape(c) + r"\b", loc.lower()) for c in FOREIGN)
+
+def loc_allowed(loc, allow):
+    """Allowlist decision for one location cell. True = keep.
+    Cells that name no recognizable place (empty, "Multiple Locations", "United States",
+    a bare unknown city) pass: the Matcher reads the JD and gates them. Cells that name
+    places, none of them allowed, drop."""
+    if not loc or not loc.strip():
+        return True
+    if allow.get("canada", True) and CANADA.search(loc):
+        return True
+    if allow.get("us_remote", True) and REMOTE.search(loc) and \
+            (not foreign_named(loc) or re.search(r"united states|\bus\b|\busa\b", loc, re.I)):
+        return True
+    if loc_match(loc, ALLOWED_ALIASES):
+        return True
+    dc = bool(DC.search(loc))
+    loc = DC.sub(" ", loc)
+    states = states_named(loc)
+    if states & set(allow.get("states", [])):
+        return True
+    if metro_hit(loc, states, allow.get("metros")):
+        return True
+    if not states and any(re.search(r"\b" + re.escape(c) + r"\b", loc.lower()) for c in OUT_CITIES):
+        return False
+    return not (states or dc or foreign_named(loc))
+
+def company_listed(company_l, names):
+    """Word-boundary containment, so "Booz Allen Hamilton" hits "Booz Allen"."""
+    for n in names:
+        n = n.lower().strip()
+        if n and re.search(r"(?<![a-z0-9])" + re.escape(n) + r"(?![a-z0-9])", company_l):
+            return True
+    return False
+
 def matches(row, prefs):
     company_l = row["company"].lower()
     role_l = row["role"].lower()
-    loc = row["location"].lower()
     for bad in prefs.get("drop_if_role_contains", []):
         if bad.lower() in role_l or bad in row["role"]:
             return False
@@ -164,27 +386,70 @@ def matches(row, prefs):
         if kw.lower() in role_l:
             return False
     # Hard no: excluded companies (incl. defense) and companies already applied to.
-    excluded = [c.lower() for c in prefs.get("exclude_companies", [])]
-    excluded += [c.lower() for c in prefs.get("defense_companies", [])]
-    excluded += [c.lower() for c in prefs.get("already_applied", [])]
-    if company_l in excluded:
+    excluded = list(prefs.get("exclude_companies", [])) + list(prefs.get("defense_companies", [])) \
+        + list(prefs.get("already_applied", []))
+    if company_listed(company_l, excluded):
         return False
-    # A source that pre-classifies roles (Early Career Radar `track`) may bypass
-    # the title regex; everything else in this function still applies.
+    # Role type is SOFT: a title that matches no role_type still passes unless it is
+    # plainly non-engineering. ECR's accepted `track` counts as a match.
     if not row.get("_track_ok") and not role_type_match(row["role"], prefs.get("role_types", [])):
-        return False
+        if OBVIOUS_NON_ENG.search(row["role"]):
+            return False
+    # Location allowlist (2026-10-14) when configured; otherwise the older soft rule:
+    # drop only when every named place is clearly outside the accepted area.
+    allow = prefs["locations"].get("allowlist")
+    if allow:
+        return loc_allowed(row["location"], allow)
     accept = prefs["locations"].get("accept", [])
-    loc_ok = loc_match(row["location"], accept)   # original casing: see loc_match docstring
-    # accept_metros is a deliberately loose net for the GitHub feeds, whose location
-    # cells are often terse. It does NOT apply to sources that ship a real structured
-    # location (_strict_loc): there a comma is the norm, not a signal, and the
-    # shortcut would admit every city in the country.
-    if (not row.get("_strict_loc")) and prefs["locations"].get("accept_metros") \
-            and ("," in loc or "hybrid" in loc):
-        loc_ok = True  # let the Matcher's eligibility gate make the final call
-    if not loc_ok:
+    if loc_match(row["location"], accept):
+        return True
+    if loc_obviously_out(row["location"], prefs["locations"].get("accept_canada", True),
+                         prefs["locations"].get("accept_all_us", False)):
         return False
     return True
+
+# --- Pending GitHub submissions (open "New Internship" issues) -----------------
+# SimplifyJobs merges community submissions into its README hours to days after they
+# are filed. The open issues are a leading indicator: on 2026-09-24 Meta's Production
+# Engineering intern sat as issue #9698 before any feed listed it. One unauthenticated
+# API call per run (GitHub allows 60/hr).
+ISSUE_FIELD = re.compile(r"^###\s+(.+?)\s*$", re.M)
+
+def parse_issue_body(body):
+    parts = ISSUE_FIELD.split(body or "")
+    return {parts[i].strip().lower(): parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
+
+def parse_issues(repo, src):
+    url = f"https://api.github.com/repos/{repo}/issues?state=open&per_page=100"
+    items = json.loads(fetch_url(url))
+    prefix = src.get("title_prefix", "New Internship").lower()
+    term = src.get("term", "Summer 2027").lower()
+    max_age = src.get("max_age_days", 30)
+    today, rows = dt.date.today(), []
+    for it in items:
+        if it.get("pull_request") or not it.get("title", "").lower().startswith(prefix):
+            continue
+        f = parse_issue_body(it.get("body"))
+        link = f.get("link to internship posting", "").split()[0] if f.get("link to internship posting") else ""
+        if not link or term not in f.get("what term(s) is this internship offered for?", "").lower():
+            continue
+        if "[x]" in f.get("advanced degree requirements", "").lower():
+            continue
+        if f.get("is this internship currently accepting applications?", "yes").lower().startswith("no"):
+            continue
+        age = float((today - dt.date.fromisoformat(it["created_at"][:10])).days)
+        if age > max_age:
+            continue
+        rows.append({
+            "company": f.get("company name", ""),
+            "role": f.get("internship title", ""),
+            "location": f.get("location", "").replace("|", "·"),
+            "url": re.sub(r"[?&]fbclid=[^&]+", "", link),
+            "age": f"{int(age)}d", "age_days": age,
+            "sponsorship": f.get("does this internship offer sponsorship?"),
+            "issue": it.get("html_url"),
+        })
+    return rows
 
 # --- Early Career Radar (earlycareerradar.com) -------------------------------
 # Jobs are embedded in the Next.js flight payload of the public listings page.
@@ -391,6 +656,31 @@ def main():
                 continue
             row["hash"] = h
             row["source"] = src["repo"]
+            new_rows.append(row)
+            seen.add(h)
+
+    for src in prefs["sources"].get("github_issues", []):
+        try:
+            rows = parse_issues(src["repo"], src)
+        except Exception as e:
+            print(f"# WARN issues {src['repo']}: {e}", file=sys.stderr)
+            continue
+        for row in rows:
+            scanned += 1
+            if not matches(row, prefs):
+                continue
+            if applied and is_tracked(row, applied):
+                tracked += 1
+                continue
+            if args.max_age_days is not None and row["age_days"] > args.max_age_days:
+                aged_out += 1
+                continue
+            passed += 1
+            h = row_hash(row)
+            if not args.ignore_seen and h in seen:
+                continue
+            row["hash"] = h
+            row["source"] = f"{src['repo']} (pending issue)"
             new_rows.append(row)
             seen.add(h)
 

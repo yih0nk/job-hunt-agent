@@ -2,6 +2,7 @@
 config/profile.yaml
 config/preferences.yaml
 config/learned-answers.yaml
+config/watchlist.yaml
 
 # Runtime state (seen-role hashes, queue, drafted packages)
 state/*

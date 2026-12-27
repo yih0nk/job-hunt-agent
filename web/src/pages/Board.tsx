@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, type Job, type Status, type TrackerPreview, type TrackerRow } from '../api'
+import { api, type AppState, type Job, type Status, type TrackerPreview, type TrackerRow } from '../api'
 import JobDetail from '../components/JobDetail'
-import { Avatar, ErrorBox, Spinner, StatusPill, useToast } from '../ui'
+import { Avatar, ErrorBox, LoadError, Spinner, StatusPill, useToast } from '../ui'
 
 const COLS: [Status, string, string][] = [
   ['drafted', 'Ready to submit', 'yellow'], ['applied', 'Applied', 'lilac'], ['interviewing', 'Interviewing', 'blue'],
@@ -52,22 +52,25 @@ function ImportPanel({ preview, onApply, onCancel, busy }: {
   )
 }
 
-export default function Board({ tick, onChange }: { tick: number; onChange: () => void }) {
+export default function Board({ tick, state, onChange }: { tick: number; state: AppState; onChange: () => void }) {
   const [jobs, setJobs] = useState<Job[] | null>(null)
   const [open, setOpen] = useState<string | null>(null)
   const [over, setOver] = useState<Status | null>(null)
   const [preview, setPreview] = useState<TrackerPreview | null>(null)
   const [importBusy, setImportBusy] = useState(false)
-  const [importError, setImportError] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)   // the last failed action; stays until dismissed
+  const [loadError, setLoadError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const [toast, showToast] = useToast()
-  const load = useCallback(async () => setJobs(await api.jobs(COLS.map(c => c[0]))), [])
+  const load = useCallback(async () => {
+    try { setJobs(await api.jobs(COLS.map(c => c[0]))); setLoadError(null) } catch (e) { setLoadError((e as Error).message) }
+  }, [])
   useEffect(() => { void load() }, [load, tick])
 
   const pickFile = async (f: File | undefined) => {
     if (!f) return
-    setImportBusy(true); setImportError(null); setPreview(null)
-    try { setPreview(await api.importTracker(f)) } catch (e) { setImportError((e as Error).message) } finally {
+    setImportBusy(true); setError(null); setPreview(null)
+    try { setPreview(await api.importTracker(f)) } catch (e) { setError(`That file wasn't imported. ${(e as Error).message}`) } finally {
       setImportBusy(false); if (fileRef.current) fileRef.current.value = ''
     }
   }
@@ -78,32 +81,39 @@ export default function Board({ tick, onChange }: { tick: number; onChange: () =
       a.href = URL.createObjectURL(new Blob([text], { type: format === 'md' ? 'text/markdown' : 'text/csv' }))
       a.download = `applications.${format}`; a.click()
       URL.revokeObjectURL(a.href)
-    } catch (e) { setImportError((e as Error).message) }
+    } catch (e) { setError(`Couldn't export your tracker. ${(e as Error).message}`) }
   }
   const applyImport = async (rows: TrackerRow[]) => {
-    setImportBusy(true); setImportError(null)
+    setImportBusy(true); setError(null)
     try {
       const r = await api.applyTrackerImport(rows)
       showToast(`Imported: ${r.added} added, ${r.updated} updated`)
       setPreview(null); void load(); onChange()
-    } catch (e) { setImportError((e as Error).message) } finally { setImportBusy(false) }
+    } catch (e) { setError(`Couldn't apply the import. ${(e as Error).message}`) } finally { setImportBusy(false) }
   }
 
   const drop = async (id: string, status: Status) => {
     setOver(null)
     const j = jobs?.find(x => x.id === id)
     if (!j || j.status === status) return
-    setJobs(js => js!.map(x => x.id === id ? { ...x, status } : x))   // optimistic
-    await api.patchJob(id, { status })
-    showToast(`${j.company} → ${COLS.find(c => c[0] === status)![1]}`)
-    void load(); onChange()
+    const label = COLS.find(c => c[0] === status)![1]
+    const put = (st: Status) => setJobs(js => js && js.map(x => x.id === id ? { ...x, status: st } : x))
+    put(status)   // optimistic
+    try {
+      await api.patchJob(id, { status })
+      setError(null); showToast(`${j.company} → ${label}`)
+      void load(); onChange()
+    } catch (e) {
+      put(j.status)   // roll the card back
+      setError(`Couldn't move ${j.company} to ${label}. ${(e as Error).message}`)
+    }
   }
 
   if (open) {
     return (
       <div>
         <div style={{ padding: '18px 30px 0' }}><button className="btn small" onClick={() => { setOpen(null); void load() }}>← Tracker</button></div>
-        <JobDetail id={open} onChange={() => { void load(); onChange() }} />
+        <JobDetail id={open} state={state} onChange={() => { void load(); onChange() }} />
       </div>
     )
   }
@@ -121,9 +131,10 @@ export default function Board({ tick, onChange }: { tick: number; onChange: () =
           <button className="btn" onClick={() => void exportTracker('md')} title="Download your applications as a Markdown table">Export MD</button>
         </div>
       </div>
-      <ErrorBox error={importError} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       {preview && <ImportPanel preview={preview} busy={importBusy} onApply={applyImport} onCancel={() => setPreview(null)} />}
-      {!jobs ? <Spinner /> : (
+      {loadError ? <LoadError what="your tracker" error={loadError} onRetry={() => { setLoadError(null); void load() }} />
+        : !jobs ? <Spinner /> : (
         <div className="board">
           {COLS.map(([status, label, colour]) => {
             const col = jobs.filter(j => j.status === status)

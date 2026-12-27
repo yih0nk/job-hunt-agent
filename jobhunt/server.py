@@ -6,7 +6,10 @@ through localhost.
 """
 from __future__ import annotations
 
+import logging
 import os
+import platform
+import re
 import secrets
 import threading
 import time
@@ -15,32 +18,36 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import llm, logos, pipeline
+from . import __version__, llm, logos, logs, pipeline
 from . import jd
 from .jd import resolve
 from .filters import job_id
-from .models import LearnedAnswer, Preferences, Profile, Settings, Source
+from .models import AnswerSet, LearnedAnswer, Preferences, Profile, Settings, Source
 from . import keystore
 from .models import TailoredResume
 from .paths import data_dir, resource_dir
 from .resume import build_data, render_pdf, render_png
 from . import tracker
-from .sources import PRESETS, detect_source
-from .store import STATUSES, Store
+from .sources import PRESETS, detect_source, probe_source
+from .store import STATUSES, DocError, Store, parse_doc
 
 TOKEN = os.environ.get("JOBHUNT_TOKEN") or secrets.token_urlsafe(24)
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+log = logging.getLogger(__name__)
 
+logs.setup()
+logs.hide(TOKEN)
 store = Store()
-llm.usage_hook = store.log_usage
+pipeline.attach(store)
+log.info("job-hunt-agent %s started (database version %d)", __version__, store.schema_version())
 
 
 def run_due(s: Settings, last_run: Optional[dict], now: float, running: bool) -> bool:
-    if s.auto_run_hours <= 0 or not s.api_key or running:
+    if s.auto_run_hours <= 0 or llm.missing(s, "score") or running:
         return False
     return not last_run or now - last_run["started"] >= s.auto_run_hours * 3600
 
@@ -52,7 +59,7 @@ def _scheduler(stop: threading.Event) -> None:
             if run_due(store.settings(), store.last_run(), time.time(), pipeline.progress.running):
                 pipeline.run_in_background(store)
         except Exception:
-            pass
+            log.exception("scheduled run check failed")
 
 
 @asynccontextmanager
@@ -87,10 +94,32 @@ async def guard(request: Request, call_next):
     return await call_next(request)
 
 
+@app.exception_handler(llm.SpendCapError)
+async def spend_cap_reached(_request: Request, e: llm.SpendCapError):
+    return JSONResponse({"error": "spend_cap", "detail": str(e), "cap": e.cap, "spent": round(e.spent, 4),
+                         "per": e.per}, status_code=402)
+
+
+@app.exception_handler(DocError)
+async def unreadable_doc(request: Request, e: DocError):
+    log.error("%s %s failed: saved %s is unreadable", request.method, request.url.path, e.doc)
+    return JSONResponse({"error": "unreadable_doc", "doc": e.doc, "detail": str(e)}, status_code=500)
+
+
+def _need(*kinds: str) -> None:
+    """400 unless these steps are set up: an Anthropic key for Claude steps, a model for local ones."""
+    problem = llm.missing(store.settings(), *kinds)
+    if problem:
+        raise HTTPException(400, problem)
+
+
 def _llm_errors(fn):
     try:
         return fn()
+    except llm.SpendCapError:
+        raise                     # answered as 402 by the handler above
     except llm.LLMError as e:
+        log.warning("model request failed: %s", logs.brief(e))
         raise HTTPException(400, str(e))
 
 
@@ -103,16 +132,52 @@ def health():
 
 @app.get("/api/state")
 def state():
-    profile, settings = store.profile(), store.settings()
+    docs, doc_errors = {}, []
+    for key, read in (("profile", store.profile), ("settings", store.settings), ("preferences", store.preferences)):
+        try:
+            docs[key] = read()
+        except DocError as e:        # the app still opens, and can say which saved document is the problem
+            docs[key] = None
+            doc_errors.append({"doc": key, "detail": str(e)})
+    profile, settings, prefs = docs["profile"], docs["settings"], docs["preferences"]
     return {
-        "has_key": bool(settings.api_key),
-        "has_profile": bool(profile.name and profile.experience),
-        "has_sources": any(s.enabled for s in store.preferences().sources),
+        "has_key": bool(settings and settings.api_key),
+        "can_score": bool(settings and not llm.missing(settings, "score")),              # true with a local model and no key
+        "can_draft": bool(settings and not llm.missing(settings, "tailor", "answers")),
+        "has_profile": bool(profile and profile.name and profile.experience),
+        "has_sources": bool(prefs and any(s.enabled for s in prefs.sources)),
         "counts": store.counts(),
         "last_run": store.last_run(),
         "progress": pipeline.progress.as_dict(),
         "data_dir": str(data_dir()),
+        "doc_errors": doc_errors,
     }
+
+
+@app.get("/api/diagnostics", response_class=PlainTextResponse)
+def diagnostics():
+    """A plain-text bundle to read and attach to a bug report: no key, no profile, no job text."""
+    try:
+        s = store.settings()
+        settings = {"anthropic key": "set" if s.api_key else "not set", **s.model_dump(exclude={"api_key"}),
+                    "local_url": re.sub(r"//[^/@]*@", "//", s.local_url)}
+    except DocError:
+        settings = {"settings": "unreadable"}
+    rows = store.row_counts()
+    lines = ["job-hunt-agent diagnostics",
+             f"generated: {time.strftime('%Y-%m-%d %H:%M:%S %z')}",
+             f"app version: {__version__}",
+             f"python: {platform.python_version()}",
+             f"os: {platform.platform()}",
+             f"database version: {store.schema_version()}",
+             "", "settings",
+             *(f"  {k}: {v}" for k, v in settings.items()),
+             "", "rows",
+             *(f"  {table}: {n}" for table, n in rows.items()),
+             f"  jobs by status: {', '.join(f'{k} {v}' for k, v in sorted(store.counts().items())) or 'none'}",
+             "", "log (last 300 lines)",
+             *logs.tail(300)]
+    return logs.redact("\n".join(lines)) + "\n"
 
 
 # --- profile ------------------------------------------------------------------------
@@ -181,7 +246,13 @@ def sources_detect(body: dict = Body(...)):
         raise HTTPException(404, "Couldn't recognize a job board there. Supported: Greenhouse, Lever, Ashby, "
                                  "Workday, SmartRecruiters, Workable, BambooHR, Recruitee, GitHub listing repos, "
                                  "and any careers page that publishes JobPosting JSON-LD.")
-    return Source(**found, enabled=True)
+    src = Source(**found, enabled=True)
+    count, err = None, ""
+    try:
+        count = probe_source(src)
+    except Exception as e:          # a wrong/retired board: say so instead of adding a dead source
+        err = str(e)[:200]
+    return {**src.model_dump(), "count": count, "probe_error": err}
 
 
 # --- tracker import -----------------------------------------------------------------
@@ -303,6 +374,7 @@ def put_settings(body: SettingsIn) -> SettingsView:
         s.local_model = body.local_model.strip()
     if body.spend_cap_usd is not None:
         s.spend_cap_usd = max(0.0, min(10000.0, float(body.spend_cap_usd)))
+        s.spend_cap_set = True       # from here on a 0 is the user's own choice: no cap
     if body.spend_cap_per in ("run", "day"):
         s.spend_cap_per = body.spend_cap_per
     store.put_settings(s)
@@ -329,7 +401,9 @@ def recap_roast():
 
 @app.get("/api/usage")
 def usage():
-    return store.usage_summary()
+    s = store.settings()
+    cap = {"usd": s.spend_cap_usd, "per": s.spend_cap_per, "spent": round(store.spent_in_window(s.spend_cap_per), 4)}
+    return {**store.usage_summary(), "cap": cap}
 
 
 @app.post("/api/settings/test")
@@ -347,8 +421,8 @@ class RunIn(BaseModel):
 
 @app.post("/api/run")
 def run(body: RunIn):
-    if body.score and not store.settings().api_key:
-        raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+    if body.score:
+        _need("score")
     started = pipeline.run_in_background(store, do_scan=body.scan, do_score=body.score)
     return {"started": started, "progress": pipeline.progress.as_dict()}
 
@@ -401,6 +475,7 @@ def add_job_from_url(body: FromUrl):
     resolved = resolve(url)
     posting = jd.fetch_posting(resolved)
     if not posting["text"] and posting.get("error"):
+        log.warning("add by link failed: %s", posting["error"])
         raise HTTPException(400, "Couldn't open that link. Check the URL, or add the role by hand.")
     company, title, location = posting["company"], posting["title"], posting["location"]
     if not (company and title):
@@ -424,14 +499,17 @@ def refetch_descriptions():
 def rescore(body: dict = Body(...)):
     """Re-score the given roles in the background (e.g. ones first scored without a description)."""
     ids = [i for i in body.get("ids", []) if store.job(i)]
-    if not store.settings().api_key and store.settings().score_provider != "local":
-        raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+    _need("score")
+    llm.preflight(store.settings(), "score")
     def work():
         for i in ids:
             try:
                 pipeline.score_one(store, i)
-            except Exception:
-                pass
+            except llm.SpendCapError as e:
+                store.update_job(i, last_error=str(e))
+                break
+            except Exception as e:
+                log.warning("re-scoring job %s failed: %s", i, logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
     threading.Thread(target=work, daemon=True).start()
     return {"started": len(ids)}
 
@@ -479,8 +557,8 @@ def draft_job(jid: str, background: bool = False):
     if not store.job(jid):
         raise HTTPException(404, "No such job")
     if background:
-        if not store.settings().api_key:
-            raise HTTPException(400, "Add your Anthropic API key in Settings first.")
+        _need("tailor", "answers")
+        llm.preflight(store.settings(), "tailor", "answers")
         return pipeline.queue_draft(store, jid)
     return _llm_errors(lambda: pipeline.draft(store, jid))
 
@@ -508,6 +586,16 @@ def edit_tailored(jid: str, tailored: dict = Body(...)):
     return pipeline.rerender(store, jid, tailored)
 
 
+@app.put("/api/jobs/{jid}/answers")
+def edit_answers(jid: str, answers: AnswerSet):
+    """User edited the drafted answers in the UI: keep their version in the package."""
+    j = store.job(jid)
+    if not j or not j.get("package"):
+        raise HTTPException(404, "No package for this job")
+    store.update_job(jid, package={**j["package"], "answers": answers.model_dump()})
+    return store.job(jid)
+
+
 @app.get("/api/jobs/{jid}/resume.pdf")
 def job_pdf(jid: str):
     j = store.job(jid)
@@ -528,7 +616,7 @@ def job_png(jid: str, page: int = 0):
     j = store.job(jid)
     if not j or not j.get("package"):
         raise HTTPException(404, "No package for this job")
-    t = TailoredResume.model_validate(j["package"]["tailored"])
+    t = parse_doc(TailoredResume, j["package"]["tailored"], "tailored resume")
     return _png(render_png(build_data(store.profile(), t)), page)
 
 

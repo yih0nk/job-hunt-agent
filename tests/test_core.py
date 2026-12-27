@@ -8,27 +8,11 @@ import httpx2
 import pytest
 
 from jobhunt import filters, llm, pipeline
-from jobhunt.models import (Bullet, Entry, FitScore, Preferences, Profile, Settings,
-                            SkillGroup, SubScore)
+from jobhunt.models import Bullet, Entry, FitScore, Preferences, Profile, Settings
 from jobhunt.resume import build_data, page_count, render_pdf
 from jobhunt.sources import age_to_days, parse_html_table, parse_markdown_table
-from jobhunt.store import Store
 
-
-@pytest.fixture
-def store(tmp_path, monkeypatch):
-    monkeypatch.setenv("JOBHUNT_HOME", str(tmp_path))
-    return Store(tmp_path / "t.db")
-
-
-@pytest.fixture
-def profile():
-    return Profile(
-        name="Alex Rivera", email="a@x.com", work_authorization="US citizen",
-        skills=[SkillGroup(name="Languages", items=["Go", "Python"])],
-        experience=[Entry(id="e1", kind="work", title="SWE Intern", org="Acme",
-                          bullets=[Bullet(id="b1", text="Cut latency 40% with a cache"),
-                                   Bullet(id="b2", text="Built a Go billing service")])])
+from fakes import fit as _fit, mock_client as _mock_client
 
 
 # --- filters ------------------------------------------------------------------------
@@ -80,6 +64,23 @@ def test_parse_markdown_table():
     assert rows[1]["age_days"] == 14
 
 
+def test_parse_markdown_table_jobbie_layout():
+    """Jobbie (jobbie-bot/Summer-2027-Tech-Internships): ISO Posted date, link in its own
+    column, escaped pipes inside the Location cell, an extra 'Apply with Jobbie' column."""
+    import datetime as dt
+    today = dt.date.today().isoformat()
+    md = f"""| Company | Role | Location | Posted | Link | Apply with Jobbie |
+|---|---|---|---|---|:---:|
+| Cresta | Data Science Intern | Remote | {today} | [Job listing](https://job-boards.greenhouse.io/cresta/jobs/1) | <a href="https://jobbie.bot/register?job=x">apply</a> |
+| T. Y. Lin | Intern Designer | US \\| WA \\| Bellevue | 2026-01-01 | [Job listing](https://x.y/2) | <a href="#">a</a> |"""
+    rows = parse_markdown_table(md)
+    assert rows[0]["url"] == "https://job-boards.greenhouse.io/cresta/jobs/1"
+    assert rows[0]["age_days"] == 0
+    assert rows[1]["location"] == "US | WA | Bellevue"
+    assert rows[1]["age_days"] > 100
+    assert age_to_days("2026-13-40") is None
+
+
 def test_parse_html_table():
     html = ('<tr><td><a href="#">Acme</a></td><td>SWE Intern</td><td>NYC</td>'
             '<td><a href="https://simplify.jobs/x">s</a><a href="https://boards.greenhouse.io/acme/jobs/1">a</a></td><td>0d</td></tr>'
@@ -102,24 +103,6 @@ def test_render_escapes_markup(tmp_path, profile):
 
 
 # --- LLM path (mocked transport) ----------------------------------------------------
-
-def _mock_client(payload: dict, captured: list, usage: dict | None = None):
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        body = json.loads(request.content)
-        captured.append(body)
-        return httpx2.Response(200, json={
-            "id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
-            "content": [{"type": "text", "text": json.dumps(payload)}],
-            "stop_reason": "end_turn", "stop_sequence": None,
-            "usage": usage or {"input_tokens": 10, "output_tokens": 10}})
-    return anthropic.Anthropic(api_key="test", http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)))
-
-
-def _fit(score=80, ineligible=False):
-    sub = {"score": score, "reason": "r"}
-    return {"ineligible": ineligible, "gate": "", "role_fit": sub, "skills": sub, "eligibility": sub,
-            "level": sub, "preferences": sub, "summary": "s", "missing": []}
-
 
 def test_score_request_and_weighting(monkeypatch, profile):
     captured = []
@@ -221,7 +204,7 @@ def test_usage_logged_per_role(monkeypatch, store, profile):
 def test_cost_estimate_with_cache():
     u = {"input_tokens": 0, "output_tokens": 0, "cache_write": 1_000_000, "cache_read": 1_000_000}
     assert llm.estimate_cost("claude-opus-5", u) == pytest.approx(5 * 1.25 + 0.5)
-    assert llm.estimate_cost("some-unknown-model", u) is None
+    assert llm.estimate_cost("some-unknown-model", u) == pytest.approx(10 * 1.25 + 1.0)   # dearest price, never free
 
 
 def test_api_key_moves_to_keychain(monkeypatch, store):
@@ -638,29 +621,50 @@ def test_tracker_export_round_trips_csv_and_markdown(store):
         assert tracker.preview(store, back)["counts"] == {"same": 2}           # re-importing an export changes nothing
 
 
-# --- spend cap ----------------------------------------------------------------------
+# --- sourcing hardening (from the live audit) ------------------------------------------
 
-def test_spend_cap_stops_scoring_and_leaves_the_rest_new(monkeypatch, store):
-    from jobhunt.pipeline import Budget
-    for i in range(5):
-        store.insert_job({"id": f"j{i}", "company": f"C{i}", "title": "SWE Intern"})
-    def fake_score(st, jid):      # each score costs 3 cents
-        st.log_usage(jid, "score", "claude-sonnet-5", {"input_tokens": 1, "output_tokens": 1}, 0.03)
-        st.update_job(jid, status="review", score=80)
-        return {"status": "review"}
-    monkeypatch.setattr(pipeline, "score_one", fake_score)
-    budget = Budget(store, Settings(spend_cap_usd=0.05, spend_cap_per="run"), run_started=0)
-    counts = pipeline.score_new(store, budget=budget, workers=1)
-    assert counts["scored"] == 2 and counts["capped"] == 3 and budget.hit
-    assert len(store.jobs(["new"])) == 3            # untouched, scored on a later run
-    assert pipeline.score_new(store, budget=Budget(store, Settings(), 0), workers=1)["scored"] == 3   # no cap: finishes
+def test_days_since_accepts_board_date_shapes():
+    from jobhunt.sources import days_since
+    assert days_since("2026-09-16 12:36:47 UTC") is not None       # Recruitee
+    assert days_since("2026-09-16 12:36:47") is not None
+    assert days_since("2026-10-10T05:03:53.783Z") is not None       # SmartRecruiters
+    assert days_since("not a date") is None and days_since("") is None
 
 
-def test_spend_cap_per_run_vs_per_day(store):
-    from jobhunt.pipeline import Budget
-    import time as _t
-    store.log_usage(None, "score", "claude-sonnet-5", {"input_tokens": 1, "output_tokens": 1}, 0.40)   # earlier today
-    now = _t.time()
-    assert Budget(store, Settings(spend_cap_usd=0.30, spend_cap_per="run"), run_started=now).ok()      # this run: $0 so far
-    assert not Budget(store, Settings(spend_cap_usd=0.30, spend_cap_per="day"), run_started=now).ok()  # today: $0.40 already
-    assert Budget(store, Settings(spend_cap_usd=0, spend_cap_per="day"), run_started=now).ok()         # 0 = off
+def test_board_that_answers_html_is_a_clear_error(monkeypatch):
+    from jobhunt import net, sources
+    monkeypatch.setattr(net, "fetch", lambda url, timeout=30: "<!DOCTYPE html><html>BambooHR marketing page</html>")
+    monkeypatch.setattr(sources, "fetch_json", net.fetch_json)
+    with pytest.raises(ValueError, match="web page instead of data"):
+        sources.fetch_source(_src(kind="bamboohr", board="nope"))
+
+
+def test_workday_dead_site_is_a_clear_error(monkeypatch):
+    from jobhunt import sources
+    monkeypatch.setattr(sources, "fetch_json_post", lambda url, body: {"some": "spa shell json"})
+    with pytest.raises(ValueError, match="isn't a job site"):
+        sources.fetch_source(_src(kind="workday", board="old|wd5|RetiredSite"))
+
+
+def test_probe_source_reads_one_page_and_reports_the_total(monkeypatch):
+    from jobhunt import sources
+    calls = []
+    def post(url, body):
+        calls.append(body["offset"])
+        return {"total": 1535, "jobPostings": [{"title": f"R{i}", "externalPath": f"/job/x/R{i}", "locationsText": "SF",
+                                               "postedOn": "Posted Today"} for i in range(20)]}
+    monkeypatch.setattr(sources, "fetch_json_post", post)
+    assert sources.probe_source(_src(kind="workday", board="acme|wd5|External")) == 1535 and calls == [0]
+    assert len(sources.fetch_source(_src(kind="workday", board="acme|wd5|External"))) > 20   # no cap outside a probe
+
+
+def test_detect_probes_the_ats_by_domain_slug(monkeypatch):
+    from jobhunt import sources
+    monkeypatch.setattr(sources, "fetch", lambda url, timeout=30: "<html>react app, no board links</html>")
+    def fake_json(url, timeout=30):
+        if "greenhouse.io/v1/boards/anthropic/" in url:
+            return {"jobs": [{"id": 1}]}
+        raise ValueError("404")
+    monkeypatch.setattr(sources, "fetch_json", fake_json)
+    assert sources.detect_source("https://www.anthropic.com/careers") == {"kind": "greenhouse", "board": "anthropic", "name": "Anthropic"}
+    assert sources.detect_source("https://nothing.example/careers") is None

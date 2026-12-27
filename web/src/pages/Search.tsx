@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { api, uid, type Level, type Preferences, type Preset, type Source, type SourceKind } from '../api'
-import { ErrorBox, Field, Spinner, TagInput } from '../ui'
+import { useState } from 'react'
+import { api, uid, type Detected, type Level, type Preferences, type Preset, type Source, type SourceKind } from '../api'
+import { ErrorBox, Field, LoadError, Spinner, TagInput } from '../ui'
+import { useLoad } from '../useLoad'
 
 const LEVELS: [Level, string][] = [
   ['internship', 'Internship / co-op'], ['new_grad', 'New grad'], ['entry', 'Entry level'],
@@ -70,7 +71,7 @@ export function SourceList({ prefs, presets, onChange }: {
   const [kind, setKind] = useState<SourceKind>('greenhouse')
   const [value, setValue] = useState('')
   const [paste, setPaste] = useState('')
-  const [detected, setDetected] = useState<Source | null>(null)
+  const [detected, setDetected] = useState<Detected | null>(null)
   const [detecting, setDetecting] = useState(false)
   const [detectError, setDetectError] = useState<string | null>(null)
   const setSources = (s: Source[]) => onChange({ ...prefs, sources: s })
@@ -87,7 +88,9 @@ export function SourceList({ prefs, presets, onChange }: {
   }
   const confirmDetected = () => {
     if (!detected) return
-    setSources([...prefs.sources, { ...detected, id: uid(), enabled: true }])
+    const { count: _c, probe_error: _e, ...src } = detected
+    void _c; void _e
+    setSources([...prefs.sources, { ...src, id: uid(), enabled: true }])
     setDetected(null); setPaste('')
   }
   const add = () => {
@@ -144,9 +147,12 @@ export function SourceList({ prefs, presets, onChange }: {
         </div>
         {detected && (
           <div className="row" style={{ marginTop: 8 }}>
-            <span className="ok" style={{ padding: '6px 10px' }}>
+            <span className={detected.probe_error || detected.count === 0 ? 'note' : 'ok'} style={{ padding: '6px 10px' }}>
               Detected <b>{detected.name}</b> · {KIND_LABEL[detected.kind]}
               <span className="muted small"> {detected.board || detected.repo || detected.url}</span>
+              {detected.count != null && <> · <b>{detected.count.toLocaleString()}</b> open role{detected.count === 1 ? '' : 's'}</>}
+              {detected.count === 0 && <span className="small"> — double-check the board id</span>}
+              {detected.probe_error && <span className="small"> — {detected.probe_error}</span>}
             </span>
             {already(detected)
               ? <span className="small muted">Already in your sources.</span>
@@ -174,17 +180,15 @@ export function SourceList({ prefs, presets, onChange }: {
 }
 
 export default function SearchPage() {
-  const [prefs, setPrefs] = useState<Preferences | null>(null)
-  const [presets, setPresets] = useState<Preset[]>([])
+  const { data, setData, error: loadError, retry } = useLoad(() => Promise.all([api.prefs(), api.presets()]))
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  useEffect(() => {
-    Promise.all([api.prefs(), api.presets()]).then(([p, ps]) => { setPrefs(p); setPresets(ps) })
-  }, [])
-  if (!prefs) return <div className="page"><Spinner /></div>
-  const change = (p: Preferences) => { setPrefs(p); setSaved(false) }
+  if (!data) return <div className="page">{loadError ? <LoadError what="your search settings" error={loadError} onRetry={retry} /> : <Spinner />}</div>
+  const [prefs, presets] = data
+  const change = (p: Preferences) => { setData([p, presets]); setSaved(false) }
   const save = async () => {
-    try { setPrefs(await api.savePrefs(prefs)); setSaved(true); setError(null) } catch (e) { setError((e as Error).message) }
+    try { setData([await api.savePrefs(prefs), presets]); setSaved(true); setError(null) }
+    catch (e) { setError(`Couldn't save your search; your edits are still here. ${(e as Error).message}`) }
   }
   const w = prefs.weights
   const setW = (k: keyof typeof w, v: number) => change({ ...prefs, weights: { ...w, [k]: v } })
@@ -195,7 +199,7 @@ export default function SearchPage() {
         <div className="row">{saved && <span className="chip mint">Saved</span>}
           <button className="btn primary" onClick={save}>Save</button></div>
       </div>
-      <ErrorBox error={error} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="card"><h2>Search</h2><SearchForm prefs={prefs} onChange={change} /></div>
       <div className="card"><h2>Sources</h2><SourceList prefs={prefs} presets={presets} onChange={change} /></div>
       <div className="card stack">

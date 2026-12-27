@@ -11,6 +11,7 @@ import uuid
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 
 def _id() -> str:
@@ -145,6 +146,9 @@ class Preferences(BaseModel):
 
 # --- Settings -----------------------------------------------------------------------
 
+DEFAULT_SPEND_CAP_USD = 5.0
+
+
 class Settings(BaseModel):
     api_key: str = ""                     # kept in the OS keychain when one is available
     model: str = "claude-opus-5"          # drafting + resume import: where quality matters most
@@ -156,7 +160,8 @@ class Settings(BaseModel):
     draft_provider: Literal["claude", "local"] = "claude"
     local_url: str = "http://localhost:11434"
     local_model: str = ""                 # e.g. "qwen3:14b"
-    spend_cap_usd: float = 0.0            # 0 = no cap; a run stops its paid steps at the cap
+    spend_cap_usd: float = DEFAULT_SPEND_CAP_USD   # paid calls stop at the cap; 0 = no cap
+    spend_cap_set: bool = False           # True once the user picks a cap, so a 0 they chose is told from an old default
     spend_cap_per: Literal["run", "day"] = "day"
 
 
@@ -191,6 +196,8 @@ class TailoredResume(BaseModel):
     entries: list[TailoredEntry]
     skills: list[SkillGroup]
     notes: list[str]           # honesty gaps / what was left out and why
+    # What the no-fabrication check changed. Set by the app, never by the model, so it is kept out of the schema.
+    warnings: SkipJsonSchema[list[str]] = []
 
 
 class DraftAnswer(BaseModel):

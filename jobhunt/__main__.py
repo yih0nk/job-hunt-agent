@@ -6,6 +6,7 @@ set, then loads the window itself.
 import argparse
 import os
 import socket
+import sys
 import threading
 import webbrowser
 
@@ -24,7 +25,12 @@ def main():
     port = args.port or free_port()
 
     import uvicorn
-    from .server import app
+    from .store import SchemaTooNewError
+    try:
+        from .server import app
+    except SchemaTooNewError as e:   # the desktop shell shows stderr when the backend exits
+        print(f"Job Hunt Agent can't start: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(3)
 
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}/")).start()

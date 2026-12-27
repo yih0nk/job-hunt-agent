@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { api, type AppState, type SettingsPatch, type SettingsView, type Usage } from '../api'
-import { ErrorBox, Field, money, Spinner } from '../ui'
+import { useEffect, useRef, useState } from 'react'
+import { api, type AppState, type SettingsPatch, type SettingsView } from '../api'
+import { copy, Cost, ErrorBox, Field, LoadError, money, Spinner } from '../ui'
+import { useLoad } from '../useLoad'
 import { MODELS } from './Onboarding'
 
 const KIND_LABEL: Record<string, string> = {
@@ -19,28 +20,51 @@ function ModelSelect({ value, onChange }: { value: string; onChange: (v: string)
 export default function SettingsPage({ state, onChange, onRerunSetup }: {
   state: AppState; onChange: () => void; onRerunSetup: () => void
 }) {
-  const [s, setS] = useState<SettingsView | null>(null)
-  const [usage, setUsage] = useState<Usage | null>(null)
+  const { data: s, setData: setS, error: loadError, retry } = useLoad(api.settings)
+  const { data: usage, error: usageError, retry: retryUsage } = useLoad(api.usage)
   const [key, setKey] = useState('')
   const [msg, setMsg] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  useEffect(() => {
-    api.settings().then(setS)
-    api.usage().then(setUsage)
-  }, [])
-  if (!s) return <div className="page"><Spinner /></div>
+  const [copied, setCopied] = useState(false)                       // the diagnostics report is on the clipboard
+  const [diagError, setDiagError] = useState<string | null>(null)
+  const errorRef = useRef<HTMLDivElement>(null)
+  // Saves happen in every card, but the error shows in the first one: bring it into view.
+  useEffect(() => { if (error) errorRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) }, [error])
+  if (!s) return <div className="page">{loadError ? <LoadError what="your settings" error={loadError} onRetry={retry} /> : <Spinner />}</div>
 
   const save = async (patch: SettingsPatch) => {
     setBusy(true); setError(null); setMsg(null)
+    let stored = false
     try {
-      setS(await api.saveSettings(patch))
-      if (patch.api_key !== undefined || patch.model || patch.score_model) { await api.testKey(); setMsg('Key and models work.') }
+      const next = await api.saveSettings(patch)
+      setS(next); stored = true
+      onChange()
+      // The key check needs a key: with none saved (local model only) a model change is just saved.
+      if (next.has_key && (patch.api_key !== undefined || patch.model || patch.score_model)) { await api.testKey(); setMsg('Key and models work.') }
       else setMsg('Saved.')
       setKey('')
-      onChange()
-    } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    } catch (e) {
+      setError(`${stored ? 'Saved, but the key check failed.' : "Couldn't save that setting."} ${(e as Error).message}`)
+    } finally { setBusy(false) }
   }
+  // Spend-cap changes move the progress figures, which come with the usage numbers.
+  const saveCap = (patch: SettingsPatch) => save(patch).then(retryUsage)
+  const diagnostics = async (deliver: (text: string) => void | Promise<void>) => {
+    setCopied(false); setDiagError(null)
+    try { await deliver(await api.diagnostics()) } catch (e) { setDiagError(`Couldn't get the diagnostics report. ${(e as Error).message}`) }
+  }
+  const saveDiagnostics = (text: string) => {
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }))
+    a.download = 'job-hunt-agent-diagnostics.txt'; a.click()
+    URL.revokeObjectURL(a.href)
+  }
+  const copyDiagnostics = async (text: string) => {
+    if (await copy(text)) setCopied(true)
+    else setDiagError("Couldn't copy the report to the clipboard. Use Save report instead.")
+  }
+  const cap = usage?.cap
 
   return (
     <div className="page">
@@ -71,7 +95,7 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
         </div>
         {busy && <Spinner />}
         {msg && <div className="ok">{msg}</div>}
-        <ErrorBox error={error} />
+        {error && <div ref={errorRef}><ErrorBox error={error} onDismiss={() => setError(null)} /></div>}
       </div>
 
       <LocalModel s={s} save={save} />
@@ -91,12 +115,12 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
 
       <div className="card stack">
         <h2>Spend</h2>
-        {!usage ? <Spinner /> : (
+        {usageError ? <LoadError what="your spend" error={usageError} onRetry={retryUsage} /> : !usage ? <Spinner /> : (
           <>
             <div className="grid3">
-              <div><div className="small muted">Today</div><div className="score" style={{ textAlign: 'left' }}>{money(usage.today)}</div></div>
-              <div><div className="small muted">Last 30 days</div><div className="score" style={{ textAlign: 'left' }}>{money(usage.last_30_days)}</div></div>
-              <div><div className="small muted">All time</div><div className="score" style={{ textAlign: 'left' }}>{money(usage.all_time)}</div></div>
+              <div><div className="small muted">Today</div><div className="score" style={{ textAlign: 'left' }}><Cost usd={usage.today} approx={usage.estimated} /></div></div>
+              <div><div className="small muted">Last 30 days</div><div className="score" style={{ textAlign: 'left' }}><Cost usd={usage.last_30_days} approx={usage.estimated} /></div></div>
+              <div><div className="small muted">All time</div><div className="score" style={{ textAlign: 'left' }}><Cost usd={usage.all_time} approx={usage.estimated} /></div></div>
             </div>
             {Object.keys(usage.by_kind_30d).length > 0 && (
               <div className="bars" style={{ gridTemplateColumns: '160px 1fr 70px' }}>
@@ -104,44 +128,66 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
                   <div key={k} style={{ display: 'contents' }}>
                     <span className="small">{KIND_LABEL[k] ?? k}</span>
                     <span className="small muted">{v.calls} call{v.calls === 1 ? '' : 's'}</span>
-                    <span className="small" style={{ textAlign: 'right' }}>{money(v.cost)}</span>
+                    <span className="small" style={{ textAlign: 'right' }}><Cost usd={v.cost} approx={usage.estimated} /></span>
                   </div>
                 ))}
               </div>
             )}
-            <p className="small muted">Estimated from token counts at list prices. Your Anthropic Console has the exact bill.</p>
+            <p className="small muted">Estimated from token counts at list prices. Your Anthropic Console has the exact bill.
+              {usage.estimated && ' Amounts marked "~" are approximate: at least one call used a model with no listed price, so it was counted at the highest listed price.'}</p>
           </>
         )}
         <div className="row" style={{ alignItems: 'center' }}>
           <b>Spend cap</b>
           <span className="small muted">$</span>
           <input type="number" min={0} step={0.5} style={{ width: 90 }} key={s.spend_cap_usd} defaultValue={s.spend_cap_usd || ''}
-            placeholder="none" disabled={busy}
-            onBlur={e => { const n = Number(e.target.value) || 0; if (n !== s.spend_cap_usd) void save({ spend_cap_usd: n }) }}
+            placeholder="no cap" disabled={busy} aria-label="Spend cap in dollars"
+            onBlur={e => { const n = Number(e.target.value) || 0; if (n !== s.spend_cap_usd) void saveCap({ spend_cap_usd: n }) }}
             onKeyDown={e => e.key === 'Enter' && (e.target as HTMLInputElement).blur()} />
-          <select style={{ width: 110 }} value={s.spend_cap_per} disabled={busy}
-            onChange={e => save({ spend_cap_per: e.target.value as 'run' | 'day' })}>
+          <select style={{ width: 110 }} value={s.spend_cap_per} disabled={busy} aria-label="Spend cap period"
+            onChange={e => saveCap({ spend_cap_per: e.target.value as 'run' | 'day' })}>
             <option value="day">per day</option>
             <option value="run">per run</option>
           </select>
-          {s.spend_cap_usd > 0 && usage && s.spend_cap_per === 'day' && (
-            <span className="small muted">{money(usage.today)} of {money(s.spend_cap_usd)} used today</span>
-          )}
         </div>
-        <p className="small muted">A run stops scoring and auto-drafting when it hits the cap; unscored roles just wait for the next run.
-          Leave empty for no cap. Things you trigger on one role (Score, Draft, Reach out) aren't blocked.</p>
+        {cap && (cap.usd > 0 ? (
+          <div className="stack" style={{ gap: 5 }}>
+            <div className="progress" role="progressbar" aria-label="Spend against the cap" aria-valuemin={0} aria-valuemax={cap.usd}
+              aria-valuenow={Math.min(cap.spent, cap.usd)}><div style={{ width: `${Math.min(100, (100 * cap.spent) / cap.usd)}%` }} /></div>
+            <span className="small muted"><Cost usd={cap.spent} approx={usage.estimated} /> of {money(cap.usd)} used{' '}
+              {cap.per === 'day' ? 'today' : 'since the latest run started (since midnight if there has been none today)'}.
+              {cap.spent >= cap.usd && ' The cap is reached: paid actions are stopped until you raise it' + (cap.per === 'day' ? ' or the day ends.' : ' or the next run starts.')}</span>
+          </div>
+        ) : <span className="small muted">No cap is set: paid actions are never stopped.</span>)}
+        <p className="small muted">Every paid action stops at the cap: Find &amp; score, auto-drafting, and what you start
+          yourself (Score, Draft package, Find people, importing a resume file, adding a role by link, Roast me). Roles a run
+          leaves unscored are scored on a later run. A new install starts at $5 per day. Enter 0, or leave the box
+          empty, for no cap. Per day counts from midnight; per run counts from the start of the latest run. Local models
+          cost nothing and are never stopped.</p>
       </div>
 
       <div className="card stack">
         <h2>Your data</h2>
-        <p>Your profile, jobs, and packages live in <code>{state.data_dir}</code>; your API key is in the system
-          keychain. Nothing is uploaded anywhere except the text sent to Claude for scoring and drafting.</p>
+        <p>Your profile, jobs, and packages live in <code>{state.data_dir}</code>.{' '}
+          {!s.has_key ? '' : s.key_in_keychain ? 'Your API key is in the system keychain. '
+            : 'Your API key is in that folder too, because this computer has no system keychain. '}
+          Nothing leaves this computer except the text sent to Claude for scoring and drafting, and company names if
+          logos are on.</p>
         <label className="check">
           <input type="checkbox" checked={s.logos} onChange={e => save({ logos: e.target.checked })} />
           Show company logos
         </label>
         <p className="small muted" style={{ marginTop: -6 }}>Looks up each company's logo once by name (Clearbit) and
           domain (Google), then keeps it on this computer. Only company names are sent.</p>
+        <div className="row" style={{ alignItems: 'center' }}>
+          <b>Diagnostics</b>
+          <button className="btn small" onClick={() => diagnostics(saveDiagnostics)}>Save report</button>
+          <button className="btn small" onClick={() => diagnostics(copyDiagnostics)}>Copy report</button>
+          {copied && <span className="small muted" role="status">Copied the report to the clipboard.</span>}
+        </div>
+        <ErrorBox error={diagError} onDismiss={() => setDiagError(null)} />
+        <p className="small muted" style={{ marginTop: -6 }}>A text report to attach to a bug report: app version, operating system,
+          your settings without the API key, row counts, and recent log lines. It has no resume text and no API key.</p>
         <div><button className="btn" onClick={onRerunSetup}>Run setup again</button></div>
       </div>
       <div className="card stack">
@@ -200,7 +246,9 @@ function LocalModel({ s, save }: { s: SettingsView; save: (p: SettingsPatch) => 
           then run <code>ollama pull qwen3:14b</code> (or any model your machine can hold) and press Refresh.
         </div>
       )}
-      <p className="small muted">Resume import and outreach always use Claude: they read PDFs and search the web.</p>
+      <p className="small muted">With both choices above set to the local model and a model picked, scoring and drafting run
+        on this computer and need no Anthropic API key. Scanning for roles never uses a model. Two things always use Claude
+        and need an Anthropic API key: importing a resume file (it reads PDFs) and outreach (it searches the web).</p>
     </div>
   )
 }

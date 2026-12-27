@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { api, uid, type Detected, type Level, type Preferences, type Preset, type Source, type SourceKind } from '../api'
-import { ErrorBox, Field, Spinner, TagInput } from '../ui'
+import { ErrorBox, Field, LoadError, Spinner, TagInput } from '../ui'
+import { useLoad } from '../useLoad'
 
 const LEVELS: [Level, string][] = [
   ['internship', 'Internship / co-op'], ['new_grad', 'New grad'], ['entry', 'Entry level'],
@@ -179,17 +180,15 @@ export function SourceList({ prefs, presets, onChange }: {
 }
 
 export default function SearchPage() {
-  const [prefs, setPrefs] = useState<Preferences | null>(null)
-  const [presets, setPresets] = useState<Preset[]>([])
+  const { data, setData, error: loadError, retry } = useLoad(() => Promise.all([api.prefs(), api.presets()]))
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  useEffect(() => {
-    Promise.all([api.prefs(), api.presets()]).then(([p, ps]) => { setPrefs(p); setPresets(ps) })
-  }, [])
-  if (!prefs) return <div className="page"><Spinner /></div>
-  const change = (p: Preferences) => { setPrefs(p); setSaved(false) }
+  if (!data) return <div className="page">{loadError ? <LoadError what="your search settings" error={loadError} onRetry={retry} /> : <Spinner />}</div>
+  const [prefs, presets] = data
+  const change = (p: Preferences) => { setData([p, presets]); setSaved(false) }
   const save = async () => {
-    try { setPrefs(await api.savePrefs(prefs)); setSaved(true); setError(null) } catch (e) { setError((e as Error).message) }
+    try { setData([await api.savePrefs(prefs), presets]); setSaved(true); setError(null) }
+    catch (e) { setError(`Couldn't save your search; your edits are still here. ${(e as Error).message}`) }
   }
   const w = prefs.weights
   const setW = (k: keyof typeof w, v: number) => change({ ...prefs, weights: { ...w, [k]: v } })
@@ -200,7 +199,7 @@ export default function SearchPage() {
         <div className="row">{saved && <span className="chip mint">Saved</span>}
           <button className="btn primary" onClick={save}>Save</button></div>
       </div>
-      <ErrorBox error={error} />
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="card"><h2>Search</h2><SearchForm prefs={prefs} onChange={change} /></div>
       <div className="card"><h2>Sources</h2><SourceList prefs={prefs} presets={presets} onChange={change} /></div>
       <div className="card stack">

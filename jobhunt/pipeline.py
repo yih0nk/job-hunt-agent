@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import jd, llm
+from . import jd, llm, verify
 from .filters import job_id, passes, same_position
 from .models import TailoredResume
 from .paths import packages_dir
@@ -367,6 +367,10 @@ def one_line_bullets(settings, profile, prefs, t: TailoredResume, pdf: Path, pag
         for key, text in new.items():
             if key in where and text.strip():
                 te, i = where[key]
+                extra = verify.new_numbers(text, [te.bullets[i]])
+                if extra:       # the shortener may cut, never add
+                    t.warnings.append(f'Kept the longer wording of a bullet: the shortened version added {", ".join(sorted(extra))}.')
+                    continue
                 te.bullets[i] = text.strip()
         pdf, pages = fit_page(profile, t, pdf)
     left = wrapped_bullets(build_data(profile, t))
@@ -407,6 +411,7 @@ def rerender(store: Store, job_id_: str, tailored: dict) -> dict:
     job = store.job(job_id_)
     pkg = job["package"]
     t = TailoredResume.model_validate(tailored)
+    t.warnings = pkg["tailored"].get("warnings", [])   # the check's record is not the client's to edit
     pdf = render_pdf(build_data(store.profile(), t), Path(pkg["pdf"]))
     pkg.update(tailored=t.model_dump(), pages=page_count(pdf))
     store.update_job(job_id_, package=pkg)

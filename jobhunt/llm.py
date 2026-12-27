@@ -16,7 +16,7 @@ from typing import Callable, Optional, TypeVar
 import anthropic
 from pydantic import BaseModel, ValidationError
 
-from . import net
+from . import net, verify
 from .models import (AnswerSet, Entry, FitScore, Preferences, Profile, Settings,
                      SkillGroup, TailoredResume)
 
@@ -452,27 +452,9 @@ Write in candidate.voice."""
 def tailor(settings: Settings, profile: Profile, prefs: Preferences, job: dict) -> TailoredResume:
     system = [{"type": "text", "text": TAILOR_SYSTEM}, _profile_block(profile, prefs)]
     out = _call(settings, system, _job_text(job), TailoredResume, "tailor")
-    # Enforce the no-fabrication contract structurally: drop anything not traceable.
-    bank = profile.bullet_index()
-    entries = {e.id for e in profile.experience}
-    clean = []
-    for te in out.entries:
-        if te.entry_id not in entries:
-            continue
-        pairs = [(b, ids) for b, ids in zip(te.bullets, _split_ids(te.source_bullet_ids, len(te.bullets)))
-                 if ids and all(i in bank for i in ids)]
-        if pairs:
-            te.bullets = [b for b, _ in pairs]
-            te.source_bullet_ids = [",".join(ids) for _, ids in pairs]
-            clean.append(te)
-    out.entries = clean
+    out.warnings = []               # the check below is the only thing that may write these
+    verify.check(profile, out)      # no fabrication: untraceable or embellished lines never reach the page
     return out
-
-
-def _split_ids(ids: list[str], n: int) -> list[list[str]]:
-    """source_bullet_ids is one string per bullet; each may hold comma-joined ids."""
-    rows = [[x.strip() for x in s.split(",") if x.strip()] for s in ids]
-    return rows + [[]] * (n - len(rows))
 
 
 # --- Application answers ------------------------------------------------------------

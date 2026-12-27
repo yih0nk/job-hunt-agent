@@ -11,6 +11,7 @@ import uuid
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 
 def _id() -> str:
@@ -195,6 +196,8 @@ class TailoredResume(BaseModel):
     entries: list[TailoredEntry]
     skills: list[SkillGroup]
     notes: list[str]           # honesty gaps / what was left out and why
+    # What the no-fabrication check changed. Set by the app, never by the model, so it is kept out of the schema.
+    warnings: SkipJsonSchema[list[str]] = []
 
 
 class DraftAnswer(BaseModel):

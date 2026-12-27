@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type AppState } from './api'
 import Onboarding from './pages/Onboarding'
 import Inbox from './pages/Inbox'
@@ -8,7 +8,7 @@ import RecapPage from './pages/Recap'
 import ProfilePage from './pages/Profile'
 import SearchPage from './pages/Search'
 import SettingsPage from './pages/Settings'
-import { ErrorBox, money, Spinner } from './ui'
+import { ErrorBox, LoadError, money, Spinner } from './ui'
 import Logo from './Logo'
 
 type Page = 'inbox' | 'ready' | 'review' | 'board' | 'recap' | 'profile' | 'search' | 'settings'
@@ -17,8 +17,10 @@ export default function App() {
   const [state, setState] = useState<AppState | null>(null)
   const [page, setPage] = useState<Page>('inbox')
   const [onboarding, setOnboarding] = useState<false | 'first' | 'restart'>(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)        // the state poll failing; clears when it recovers
+  const [runError, setRunError] = useState<string | null>(null)  // a run that failed to start; stays until dismissed
   const [tick, setTick] = useState(0)   // bumps when a run finishes, so lists reload
+  const loaded = useRef(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -28,6 +30,9 @@ export default function App() {
         return s
       })
       setError(null)
+      // On the first load that succeeds (it may be a retry), send an unfinished setup to onboarding.
+      if (!loaded.current && (!s.has_key || !s.has_profile || !s.has_sources)) setOnboarding('first')
+      loaded.current = true
       return s
     } catch (e) {
       setError(String((e as Error).message))
@@ -35,11 +40,7 @@ export default function App() {
     }
   }, [])
 
-  useEffect(() => {
-    refresh().then(s => {
-      if (s && (!s.has_key || !s.has_profile || !s.has_sources)) setOnboarding('first')
-    })
-  }, [refresh])
+  useEffect(() => { void refresh() }, [refresh])
 
   // Poll quickly while a run is going, slowly otherwise.
   useEffect(() => {
@@ -50,14 +51,19 @@ export default function App() {
   const startRun = async () => {
     try {
       await api.run(true, true)
+      setRunError(null)
       await refresh()
     } catch (e) {
-      setError(String((e as Error).message))
+      setRunError(`Couldn't start the run. ${(e as Error).message}`)
     }
   }
 
   if (!state) {
-    return <div className="empty">{error ? <ErrorBox error={`Can't reach the local backend: ${error}`} /> : <Spinner />}</div>
+    return (
+      <div className="empty">
+        {error ? <LoadError what="the app" error={error} onRetry={() => { setError(null); void refresh() }} /> : <Spinner />}
+      </div>
+    )
   }
 
   if (onboarding) {
@@ -119,7 +125,12 @@ export default function App() {
         </div>
       </nav>
       <main className="main">
-        {error && <div style={{ padding: 12 }}><ErrorBox error={error} /></div>}
+        {(error || runError) && (
+          <div className="stack" style={{ padding: 12, gap: 8 }}>
+            <ErrorBox error={error} />
+            <ErrorBox error={runError} onDismiss={() => setRunError(null)} />
+          </div>
+        )}
         {(page === 'inbox' || page === 'ready') && (
           <Inbox tick={tick} counts={c} onChange={refresh} onReview={() => setPage('review')} startTab={page === 'ready' ? 1 : 0} />
         )}

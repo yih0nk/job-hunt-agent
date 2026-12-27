@@ -11,7 +11,8 @@ from typing import Any, Optional, TypeVar
 from pydantic import BaseModel
 
 from . import keystore
-from .models import Preferences, Profile, Settings
+from .llm import price_known
+from .models import DEFAULT_SPEND_CAP_USD, Preferences, Profile, Settings
 from .paths import db_path
 
 T = TypeVar("T", bound=BaseModel)
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS usage (
   output_tokens INTEGER NOT NULL,
   cache_write INTEGER NOT NULL DEFAULT 0,
   cache_read INTEGER NOT NULL DEFAULT 0,
-  cost REAL                          -- USD estimate; NULL when the model's price is unknown
+  cost REAL                          -- USD estimate (NULL only in rows from before unknown models were priced)
 );
 CREATE INDEX IF NOT EXISTS usage_job ON usage(job_id);
 CREATE TABLE IF NOT EXISTS runs (
@@ -80,6 +81,8 @@ class Store:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN last_error TEXT DEFAULT ''")
         if "outreach" not in cols:     # contacts + drafted messages (JSON)
             self.conn.execute("ALTER TABLE jobs ADD COLUMN outreach TEXT")
+        if "score_attempts" not in cols:   # failed scoring tries, so a run stops re-billing them
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN score_attempts INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
         try:
             os.chmod(self.path, 0o600)   # personal details (and the API key if no keychain)
@@ -113,6 +116,8 @@ class Store:
         elif s.api_key and keystore.put(s.api_key):
             # A key saved before keychain support: move it out of the database.
             self.put_doc("settings", s.model_copy(update={"api_key": ""}))
+        if not s.spend_cap_set and s.spend_cap_usd <= 0:
+            s.spend_cap_usd = DEFAULT_SPEND_CAP_USD   # a 0 stored before caps had a default was never a choice
         return s
 
     def put_settings(self, s: Settings) -> None:
@@ -165,6 +170,11 @@ class Store:
         q += " ORDER BY COALESCE(score, -1) DESC, first_seen DESC LIMIT ?"
         return [_row(r) for r in self._q(q, (*args, limit))]
 
+    def scorable(self, max_attempts: int, limit: int = 60) -> list[dict]:
+        """New roles that have not used up their scoring attempts, newest first."""
+        return [_row(r) for r in self._q("SELECT * FROM jobs WHERE status='new' AND score_attempts < ? "
+                                         "ORDER BY first_seen DESC LIMIT ?", (max_attempts, limit))]
+
     def tracked_pairs(self) -> list[tuple[str, str]]:
         """(company, title) of everything already drafted or applied — used for dedup."""
         rows = self._q("SELECT company, title FROM jobs WHERE status IN "
@@ -209,21 +219,35 @@ class Store:
     def spend_since(self, ts: float) -> float:
         return self._q("SELECT COALESCE(SUM(cost), 0) c FROM usage WHERE ts >= ?", (ts,))[0]["c"]
 
+    def cap_window_start(self, per: str) -> float:
+        """Where the spend-cap window begins: local midnight, or the latest run's start if that is later."""
+        start = local_midnight()
+        if per == "run":
+            start = max(start, self._q("SELECT COALESCE(MAX(started), 0) s FROM runs")[0]["s"])
+        return start
+
+    def spent_in_window(self, per: str) -> float:
+        return self.spend_since(self.cap_window_start(per))
+
+    def _estimated(self, where: str = "1", args: tuple = ()) -> bool:
+        """True if any of these calls used a model with no listed price (so its cost is a guess)."""
+        return any(not price_known(r["model"]) for r in self._q(f"SELECT DISTINCT model FROM usage WHERE {where}", args))
+
     def job_cost(self, job_id: str) -> dict:
         rows = self._q("SELECT kind, COALESCE(SUM(cost), 0) c FROM usage WHERE job_id=? GROUP BY kind", (job_id,))
         by = {r["kind"]: round(r["c"], 4) for r in rows}
-        return {"total": round(sum(by.values()), 4), "by_kind": by}
+        return {"total": round(sum(by.values()), 4), "by_kind": by, "estimated": self._estimated("job_id=?", (job_id,))}
 
     def usage_summary(self) -> dict:
         now = time.time()
-        day = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
         rows = self._q("SELECT kind, COUNT(*) n, COALESCE(SUM(cost), 0) c FROM usage "
                        "WHERE ts >= ? GROUP BY kind", (now - 30 * 86400,))
         return {
-            "today": round(self.spend_since(day), 4),
+            "today": round(self.spend_since(local_midnight(now)), 4),
             "last_30_days": round(self.spend_since(now - 30 * 86400), 4),
             "all_time": round(self.spend_since(0), 4),
             "by_kind_30d": {r["kind"]: {"calls": r["n"], "cost": round(r["c"], 4)} for r in rows},
+            "estimated": self._estimated(),
         }
 
     # --- runs -------------------------------------------------------------------
@@ -248,6 +272,10 @@ class Store:
         d = dict(rows[0])
         d["summary"] = json.loads(d["summary"]) if d["summary"] else None
         return d
+
+
+def local_midnight(now: Optional[float] = None) -> float:
+    return time.mktime(time.localtime(time.time() if now is None else now)[:3] + (0, 0, 0, 0, 0, -1))
 
 
 def _row(r: sqlite3.Row) -> dict:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextvars
 import json
+import re
 import urllib.error
 from typing import Callable, Optional, TypeVar
 
@@ -25,31 +26,51 @@ T = TypeVar("T", bound=BaseModel)
 _FALLBACK_MODELS = ("claude-opus-5", "claude-fable-5")
 
 # USD per million tokens: (input, output, cache read). Cache writes bill at 1.25x input.
-# Estimates for the in-app spend display; the Anthropic Console is the source of truth.
+# Estimates from platform.claude.com/docs/en/about-claude/pricing (read 2026-12-26); the Console is the source of truth.
 PRICES = {
+    "claude-fable-5-2": (8.0, 40.0, 0.20),
     "claude-fable-5-1": (10.0, 50.0, 0.25),
     "claude-fable-5": (10.0, 50.0, 1.0),
+    "claude-opus-5-6": (4.0, 20.0, 0.20),
     "claude-opus-5-5": (4.0, 20.0, 0.20),
     "claude-opus-5": (5.0, 25.0, 0.50),
     "claude-opus-4-8": (5.0, 25.0, 0.50),
+    "claude-opus-4-7": (5.0, 25.0, 0.50),
+    "claude-opus-4-6": (5.0, 25.0, 0.50),
+    "claude-opus-4-5": (5.0, 25.0, 0.50),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.10),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10),
     "claude-sonnet-5": (2.0, 10.0, 0.20),
     "claude-sonnet-4-6": (3.0, 15.0, 0.30),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
     "claude-haiku-4-5": (1.0, 5.0, 0.10),
 }
+# Models priced higher once a request's whole prompt passes a token threshold: (threshold, price).
+LONG_PROMPT_PRICES = {"claude-haiku-5-5": (100_000, (0.50, 2.50, 0.05))}
+FALLBACK_PRICE = max(PRICES.values())   # an unknown model is charged at the dearest known price, never $0
+_DATED = re.compile(r"-\d{8}$")          # claude-haiku-4-5-20251001 is priced as claude-haiku-4-5
 
 WEB_SEARCH_USD = 0.01   # $10 per 1,000 searches
 
 # Set by the app: called after every API call with (job_id, kind, model, usage, cost).
 usage_hook: Optional[Callable[[Optional[str], str, str, dict, Optional[float]], None]] = None
+# Set by the app: USD already spent in the current cap window ("day" or "run").
+spent_hook: Optional[Callable[[str], float]] = None
 # The role a call is for, so spend can be shown per role.
 current_job: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("current_job", default=None)
 
 
-def estimate_cost(model: str, u: dict) -> Optional[float]:
-    price = PRICES.get(model)
-    if not price:
-        return None
-    pin, pout, pread = price
+def price_known(model: str) -> bool:
+    """False when a cost for this model is the fallback estimate. Local models are known: $0."""
+    return model.startswith("local:") or _DATED.sub("", model) in PRICES
+
+
+def estimate_cost(model: str, u: dict) -> float:
+    model = _DATED.sub("", model)
+    pin, pout, pread = PRICES.get(model, FALLBACK_PRICE)
+    threshold, long_price = LONG_PROMPT_PRICES.get(model, (None, None))
+    if threshold and u["input_tokens"] + u["cache_write"] + u["cache_read"] > threshold:
+        pin, pout, pread = long_price
     return (u["input_tokens"] * pin + u["cache_write"] * pin * 1.25
             + u["cache_read"] * pread + u["output_tokens"] * pout) / 1e6
 
@@ -61,9 +82,7 @@ def _record(kind: str, model: str, usage) -> None:
          "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
          "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0}
     searches = getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0
-    cost = estimate_cost(model, u)
-    if cost is not None:
-        cost += searches * WEB_SEARCH_USD
+    cost = estimate_cost(model, u) + searches * WEB_SEARCH_USD
     try:
         usage_hook(current_job.get(), kind, model, u, cost)
     except Exception:
@@ -72,6 +91,35 @@ def _record(kind: str, model: str, usage) -> None:
 
 class LLMError(RuntimeError):
     pass
+
+
+class BadOutputError(LLMError):
+    """The model answered (and was billed) but the reply was unusable; retrying costs again."""
+
+
+class SpendCapError(LLMError):
+    """The spend cap is reached; no paid call was made."""
+
+    def __init__(self, cap: float, spent: float, per: str):
+        self.cap, self.spent, self.per = cap, spent, per
+        super().__init__(f"You've reached your spend cap (${spent:.2f} of ${cap:.2f} per {per}). "
+                         "Raise it under Settings → Spend to keep going.")
+
+
+def check_spend(settings: Settings) -> None:
+    """The one gate every paid call passes, right before the request. A cap of 0 means no cap."""
+    cap = float(settings.spend_cap_usd or 0)
+    if cap <= 0 or spent_hook is None:
+        return
+    spent = spent_hook(settings.spend_cap_per)
+    if spent >= cap:
+        raise SpendCapError(cap, spent, settings.spend_cap_per)
+
+
+def preflight(settings: Settings, *kinds: str) -> None:
+    """Raise now if a step of these kinds could not start (used before queueing background work)."""
+    if not all(uses_local(settings, k) for k in kinds):
+        check_spend(settings)
 
 
 def _client(settings: Settings) -> anthropic.Anthropic:
@@ -84,7 +132,7 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
           out: type[T], kind: str, model: Optional[str] = None, max_tokens: int = 16000,
           tools: Optional[list[dict]] = None) -> T:
     model = model or settings.model
-    if _uses_local(settings, kind) and not tools and isinstance(content, str):
+    if uses_local(settings, kind) and not tools and isinstance(content, str):
         return _call_local(settings, system, content, out, kind)
     messages: list[dict] = [{"role": "user", "content": content}]
     kwargs: dict = dict(model=model, max_tokens=max_tokens, system=system, output_format=out)
@@ -98,6 +146,7 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
         kwargs["betas"] = ["server-side-fallback-2026-07-01"]
         kwargs["fallbacks"] = "default"
     for _ in range(5):  # server tools (web search) can pause a long turn; resume it
+        check_spend(settings)
         try:
             resp = _client(settings).beta.messages.parse(messages=messages, **kwargs)
         except anthropic.AuthenticationError as e:
@@ -109,16 +158,16 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
         except anthropic.APIConnectionError as e:
             raise LLMError("Could not reach the Anthropic API. Check your connection.") from e
         except ValidationError as e:  # the SDK validates the structured reply against `out`
-            raise LLMError("The model's response didn't match the expected format. Try again.") from e
+            raise BadOutputError("The model's response didn't match the expected format. Try again.") from e
         _record(kind, resp.model or model, resp.usage)
         if resp.stop_reason != "pause_turn":
             break
         messages = messages + [{"role": "assistant", "content": [
             b.model_dump(exclude_none=True, exclude={"parsed_output"}) for b in resp.content]}]
     if resp.stop_reason == "refusal":
-        raise LLMError("The model declined this request.")
+        raise BadOutputError("The model declined this request.")
     if resp.stop_reason in ("max_tokens", "pause_turn") or resp.parsed_output is None:
-        raise LLMError("The model's response was cut off or malformed. Try again.")
+        raise BadOutputError("The model's response was cut off or malformed. Try again.")
     return resp.parsed_output
 
 
@@ -130,7 +179,7 @@ LOCAL_KINDS = {"score": "score_provider", "extract": "score_provider", "roast": 
                "tailor": "draft_provider", "answers": "draft_provider"}
 
 
-def _uses_local(settings: Settings, kind: str) -> bool:
+def uses_local(settings: Settings, kind: str) -> bool:
     field = LOCAL_KINDS.get(kind)
     return bool(field and getattr(settings, field, "claude") == "local")
 
@@ -176,7 +225,7 @@ def _call_local(settings: Settings, system: list[dict], content: str, out: type[
             last_err = str(e)[:500]
             messages += [{"role": "assistant", "content": text},
                          {"role": "user", "content": f"That JSON didn't match the schema: {last_err}. Reply again with valid JSON only."}]
-    raise LLMError(f"The local model's reply didn't match the expected format. Try a larger model. ({last_err[:120]})")
+    raise BadOutputError(f"The local model's reply didn't match the expected format. Try a larger model. ({last_err[:120]})")
 
 
 def check_key(settings: Settings) -> None:

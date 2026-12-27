@@ -145,6 +145,9 @@ class Preferences(BaseModel):
 
 # --- Settings -----------------------------------------------------------------------
 
+DEFAULT_SPEND_CAP_USD = 5.0
+
+
 class Settings(BaseModel):
     api_key: str = ""                     # kept in the OS keychain when one is available
     model: str = "claude-opus-5"          # drafting + resume import: where quality matters most
@@ -156,7 +159,8 @@ class Settings(BaseModel):
     draft_provider: Literal["claude", "local"] = "claude"
     local_url: str = "http://localhost:11434"
     local_model: str = ""                 # e.g. "qwen3:14b"
-    spend_cap_usd: float = 0.0            # 0 = no cap; a run stops its paid steps at the cap
+    spend_cap_usd: float = DEFAULT_SPEND_CAP_USD   # paid calls stop at the cap; 0 = no cap
+    spend_cap_set: bool = False           # True once the user picks a cap, so a 0 they chose is told from an old default
     spend_cap_per: Literal["run", "day"] = "day"
 
 

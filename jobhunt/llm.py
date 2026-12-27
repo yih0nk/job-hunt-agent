@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextvars
 import json
+import logging
 import re
 import urllib.error
 from typing import Callable, Optional, TypeVar
@@ -21,6 +22,7 @@ from .models import (AnswerSet, Entry, FitScore, Preferences, Profile, Settings,
                      SkillGroup, TailoredResume)
 
 T = TypeVar("T", bound=BaseModel)
+log = logging.getLogger(__name__)
 
 # Models that support server-side refusal fallbacks.
 _FALLBACK_MODELS = ("claude-opus-5", "claude-fable-5")
@@ -75,18 +77,27 @@ def estimate_cost(model: str, u: dict) -> float:
             + u["cache_read"] * pread + u["output_tokens"] * pout) / 1e6
 
 
+def _note(kind: str, model: str, u: dict, cost: float) -> None:
+    """Log one line for a finished call, then hand its usage to the store."""
+    log.info("llm call kind=%s model=%s input=%d output=%d cache_write=%d cache_read=%d cost_usd=%.4f%s", kind, model,
+             u["input_tokens"], u["output_tokens"], u["cache_write"], u["cache_read"], cost,
+             "" if price_known(model) else " (estimate: unknown model)")
+    if usage_hook is None:
+        return
+    try:
+        usage_hook(current_job.get(), kind, model, u, cost)
+    except Exception:   # never fail a call because spend logging failed, but do say so
+        log.warning("could not record usage for a %s call", kind, exc_info=True)
+
+
 def _record(kind: str, model: str, usage) -> None:
-    if usage is None or usage_hook is None:
+    if usage is None:
         return
     u = {"input_tokens": usage.input_tokens or 0, "output_tokens": usage.output_tokens or 0,
          "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
          "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0}
     searches = getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0
-    cost = estimate_cost(model, u) + searches * WEB_SEARCH_USD
-    try:
-        usage_hook(current_job.get(), kind, model, u, cost)
-    except Exception:
-        pass  # never fail a call because spend logging failed
+    _note(kind, model, u, estimate_cost(model, u) + searches * WEB_SEARCH_USD)
 
 
 class LLMError(RuntimeError):
@@ -214,10 +225,9 @@ def _call_local(settings: Settings, system: list[dict], content: str, out: type[
     for _ in range(2):  # one retry with the validation error fed back
         r = _ollama(settings, "/api/chat", {"model": settings.local_model, "messages": messages, "format": schema,
                                             "stream": False, "options": {"temperature": 0.2, "num_ctx": 32768}})
-        if usage_hook:
-            usage_hook(current_job.get(), kind, "local:" + settings.local_model,
-                       {"input_tokens": r.get("prompt_eval_count", 0), "output_tokens": r.get("eval_count", 0),
-                        "cache_write": 0, "cache_read": 0}, 0.0)
+        _note(kind, "local:" + settings.local_model, {"input_tokens": r.get("prompt_eval_count", 0),
+                                                      "output_tokens": r.get("eval_count", 0),
+                                                      "cache_write": 0, "cache_read": 0}, 0.0)
         text = (r.get("message") or {}).get("content", "")
         try:
             return out.model_validate_json(text)

@@ -5,22 +5,24 @@ Nothing here submits anything. A package is a PDF + drafted answers for human re
 """
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import threading
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import jd, llm, verify
+from . import jd, llm, logs, verify
 from .filters import job_id, passes, same_position
 from .models import TailoredResume
 from .paths import packages_dir
 from .resume import build_data, page_count, render_pdf, wrapped_bullets
 from .sources import fetch_source
 from .store import Store, parse_doc
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -56,6 +58,7 @@ def scan(store: Store) -> dict:
         try:
             rows = fetch_source(src)
         except Exception as e:
+            log.warning("source failed kind=%s name=%s: %s", src.kind, src.name or src.board or src.repo, logs.brief(e))
             counts["source_errors"].append(f"{src.name or src.kind}: {e}")
             progress.errors.append(f"Source failed: {src.name or src.kind}: {e}")
             progress.done += 1
@@ -172,14 +175,16 @@ def score_new(store: Store, limit: int = 60, workers: int = 4) -> dict:
         except llm.BadOutputError as e:    # billed, and likely to fail the same way again
             counts["failed"] += 1
             progress.errors.append(f"{j['company']}: {e}")
+            log.warning("scoring job %s failed: %s", j["id"], logs.brief(e))
             _note_failed_score(store, j, e)
         except llm.LLMError as e:          # setup or network trouble: free, so it may retry
             counts["failed"] += 1
             progress.errors.append(f"{j['company']}: {e}")
+            log.warning("scoring job %s failed: %s", j["id"], logs.brief(e))
         except Exception as e:
             counts["failed"] += 1
             progress.errors.append(f"{j['company']}: {e}")
-            traceback.print_exc()
+            log.exception("scoring job %s crashed", j["id"])
             _note_failed_score(store, j, e)
         finally:
             progress.done += 1
@@ -430,6 +435,7 @@ def _draft_loop(store: Store) -> None:
         try:
             draft(store, jid)
         except Exception as e:
+            log.warning("background draft of job %s failed: %s", jid, logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
             store.update_job(jid, status=prev, last_error=str(e)[:500])
         finally:
             _drafts.task_done()
@@ -455,6 +461,12 @@ def recover_interrupted(store: Store) -> None:
 
 
 # --- Full run -----------------------------------------------------------------------
+
+def _numbers(summary: dict) -> dict:
+    """A run summary reduced to counts, so it is safe to log (no company names or messages)."""
+    return {k: _numbers(v) if isinstance(v, dict) else len(v) if isinstance(v, list) else
+            v if isinstance(v, (int, float)) else bool(v) for k, v in summary.items()}
+
 
 def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
     if not _run_lock.acquire(blocking=False):
@@ -483,6 +495,7 @@ def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
                         capped = str(e)
                         break
                     except Exception as e:
+                        log.warning("draft of job %s failed: %s", j["id"], logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
                         progress.errors.append(f"Draft {j['company']}: {e}")
                     progress.done += 1
                 summary["drafted"] = drafted
@@ -491,6 +504,10 @@ def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
                 progress.errors.append(f"Stopped: {capped} Unscored roles wait for the next run.")
         progress.summary = summary
         store.finish_run(run_id, summary)
+        log.info("run %d finished: %s", run_id, _numbers(summary))
+    except Exception:
+        log.exception("run crashed")
+        raise
     finally:
         progress.running, progress.stage, progress.message = False, "", ""
         _run_lock.release()

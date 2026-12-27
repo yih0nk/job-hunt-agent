@@ -141,13 +141,14 @@ class Store:
                 f"backup from {Path(self.path).parent / 'backups'}.")
         if version == len(MIGRATIONS):
             return
-        if self._q("SELECT COUNT(*) FROM sqlite_master")[0][0]:
-            self._backup(version)        # an existing database: keep a copy before touching it
+        existing = bool(self._q("SELECT COUNT(*) FROM sqlite_master")[0][0])
+        if existing:
+            self._backup(version)        # keep a copy before touching it
         for n in range(version, len(MIGRATIONS)):
             MIGRATIONS[n](self.conn)
             self.conn.execute(f"PRAGMA user_version = {n + 1}")
             self.conn.commit()
-        log.info("database schema upgraded from version %d to %d", version, len(MIGRATIONS))
+        log.info("database %s version %d", f"upgraded from version {version} to" if existing else "created at", len(MIGRATIONS))
 
     def _backup(self, version: int) -> Path:
         """Copy the whole database into backups/ next to it, then keep only the newest few."""
@@ -267,6 +268,9 @@ class Store:
 
     def counts(self) -> dict[str, int]:
         return {r["status"]: r["n"] for r in self._q("SELECT status, COUNT(*) n FROM jobs GROUP BY status")}
+
+    def row_counts(self) -> dict[str, int]:
+        return {t: self._q(f"SELECT COUNT(*) FROM {t}")[0][0] for t in ("jobs", "runs", "usage", "docs")}
 
     def recap(self, review_threshold: int) -> dict:
         """Season stats for the shareable recap card."""

@@ -6,7 +6,10 @@ through localhost.
 """
 from __future__ import annotations
 
+import logging
 import os
+import platform
+import re
 import secrets
 import threading
 import time
@@ -15,11 +18,11 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import llm, logos, pipeline
+from . import __version__, llm, logos, logs, pipeline
 from . import jd
 from .jd import resolve
 from .filters import job_id
@@ -34,9 +37,13 @@ from .store import STATUSES, DocError, Store, parse_doc
 
 TOKEN = os.environ.get("JOBHUNT_TOKEN") or secrets.token_urlsafe(24)
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+log = logging.getLogger(__name__)
 
+logs.setup()
+logs.hide(TOKEN)
 store = Store()
 pipeline.attach(store)
+log.info("job-hunt-agent %s started (database version %d)", __version__, store.schema_version())
 
 
 def run_due(s: Settings, last_run: Optional[dict], now: float, running: bool) -> bool:
@@ -52,7 +59,7 @@ def _scheduler(stop: threading.Event) -> None:
             if run_due(store.settings(), store.last_run(), time.time(), pipeline.progress.running):
                 pipeline.run_in_background(store)
         except Exception:
-            pass
+            log.exception("scheduled run check failed")
 
 
 @asynccontextmanager
@@ -94,7 +101,8 @@ async def spend_cap_reached(_request: Request, e: llm.SpendCapError):
 
 
 @app.exception_handler(DocError)
-async def unreadable_doc(_request: Request, e: DocError):
+async def unreadable_doc(request: Request, e: DocError):
+    log.error("%s %s failed: saved %s is unreadable", request.method, request.url.path, e.doc)
     return JSONResponse({"error": "unreadable_doc", "doc": e.doc, "detail": str(e)}, status_code=500)
 
 
@@ -104,6 +112,7 @@ def _llm_errors(fn):
     except llm.SpendCapError:
         raise                     # answered as 402 by the handler above
     except llm.LLMError as e:
+        log.warning("model request failed: %s", logs.brief(e))
         raise HTTPException(400, str(e))
 
 
@@ -134,6 +143,32 @@ def state():
         "data_dir": str(data_dir()),
         "doc_errors": doc_errors,
     }
+
+
+@app.get("/api/diagnostics", response_class=PlainTextResponse)
+def diagnostics():
+    """A plain-text bundle to read and attach to a bug report: no key, no profile, no job text."""
+    try:
+        s = store.settings()
+        settings = {"anthropic key": "set" if s.api_key else "not set", **s.model_dump(exclude={"api_key"}),
+                    "local_url": re.sub(r"//[^/@]*@", "//", s.local_url)}
+    except DocError:
+        settings = {"settings": "unreadable"}
+    rows = store.row_counts()
+    lines = ["job-hunt-agent diagnostics",
+             f"generated: {time.strftime('%Y-%m-%d %H:%M:%S %z')}",
+             f"app version: {__version__}",
+             f"python: {platform.python_version()}",
+             f"os: {platform.platform()}",
+             f"database version: {store.schema_version()}",
+             "", "settings",
+             *(f"  {k}: {v}" for k, v in settings.items()),
+             "", "rows",
+             *(f"  {table}: {n}" for table, n in rows.items()),
+             f"  jobs by status: {', '.join(f'{k} {v}' for k, v in sorted(store.counts().items())) or 'none'}",
+             "", "log (last 300 lines)",
+             *logs.tail(300)]
+    return logs.redact("\n".join(lines)) + "\n"
 
 
 # --- profile ------------------------------------------------------------------------
@@ -431,6 +466,7 @@ def add_job_from_url(body: FromUrl):
     resolved = resolve(url)
     posting = jd.fetch_posting(resolved)
     if not posting["text"] and posting.get("error"):
+        log.warning("add by link failed: %s", posting["error"])
         raise HTTPException(400, "Couldn't open that link. Check the URL, or add the role by hand.")
     company, title, location = posting["company"], posting["title"], posting["location"]
     if not (company and title):
@@ -464,8 +500,8 @@ def rescore(body: dict = Body(...)):
             except llm.SpendCapError as e:
                 store.update_job(i, last_error=str(e))
                 break
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning("re-scoring job %s failed: %s", i, logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
     threading.Thread(target=work, daemon=True).start()
     return {"started": len(ids)}
 

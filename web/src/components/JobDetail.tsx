@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, type FitScore, type Job, type Profile, type Status, type Tailored } from '../api'
 import Outreach from './Outreach'
 import Receipts from './Receipts'
-import { ago, Avatar, copy, ErrorBox, money, ResumePreview, Spinner, StatusPill, Sticker, useToast } from '../ui'
+import { ago, Avatar, copy, ErrorBox, LoadError, money, ResumePreview, Spinner, StatusPill, Sticker, useToast } from '../ui'
 
 const PARTS: [keyof FitScore, string][] = [
   ['role_fit', 'Role fit'], ['skills', 'Skills'], ['eligibility', 'Eligibility'], ['level', 'Level'], ['preferences', 'Preferences'],
@@ -17,39 +17,52 @@ const MOVES: [Status, string][] = [
   ['rejected', 'Rejected'], ['archived', 'Archived'],
 ]
 
-export default function JobDetail({ id, tick = 0, onChange }: { id: string; tick?: number; onChange: () => void }) {
+export default function JobDetail({ id, tick = 0, onChange, onDrafted }: {
+  id: string; tick?: number; onChange: () => void; onDrafted?: (j: Job) => void
+}) {
   const [job, setJob] = useState<Job | null>(null)
   const [busy, setBusy] = useState<'' | 'score'>('')
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)           // the last failed action; stays until dismissed
+  const [loadError, setLoadError] = useState<string | null>(null)   // the last fetch of this role failed
   const [toast, showToast] = useToast()
 
-  const reload = useCallback(() => api.job(id).then(setJob).catch(e => setError((e as Error).message)), [id])
-  useEffect(() => { setJob(null); setError(null); void reload() }, [id, reload])
+  const reload = useCallback(() => api.job(id).then(j => { setJob(j); setLoadError(null) })
+    .catch(e => setLoadError((e as Error).message)), [id])
+  useEffect(() => { setJob(null); setError(null); setLoadError(null); void reload() }, [id, reload])
   useEffect(() => { if (tick) void reload() }, [tick, reload])
   // Poll while a background draft is running.
   useEffect(() => {
     if (job?.status !== 'drafting') return
     const t = window.setInterval(async () => {
-      const j = await api.job(id)
-      setJob(j)
-      if (j.status !== 'drafting') { onChange(); if (j.package) showToast('Package ready') }
+      try {
+        const j = await api.job(id)
+        setJob(j); setLoadError(null)
+        if (j.status !== 'drafting') { onChange(); if (j.package) showToast('Package ready') }
+      } catch (e) { setLoadError((e as Error).message) }
     }, 3000)
     return () => window.clearInterval(t)
   }, [job?.status, id, onChange, showToast])
 
-  if (!job) return <div className="detail-inner">{error ? <ErrorBox error={error} /> : <Spinner />}</div>
+  const loadFailed = loadError && <LoadError what="this role" error={loadError} onRetry={() => { setLoadError(null); void reload() }} />
+  if (!job) return <div className="detail-inner">{loadFailed || <Spinner />}</div>
 
   const score = async () => {
     setBusy('score'); setError(null)
-    try { setJob(await api.score(job.id)); onChange() } catch (e) { setError((e as Error).message) } finally { setBusy('') }
+    try { setJob(await api.score(job.id)); onChange() } catch (e) { setError(`Couldn't score this role. ${(e as Error).message}`) } finally { setBusy('') }
   }
   const draft = async () => {
     setError(null)
-    try { setJob(await api.draftLater(job.id)); onChange() } catch (e) { setError((e as Error).message) }
+    try {
+      const j = await api.draftLater(job.id)
+      setJob(j); onDrafted?.(j); onChange()
+    } catch (e) { setError(`Couldn't start drafting. ${(e as Error).message}`) }
   }
   const setStatus = async (status: Status) => {
-    setJob(await api.patchJob(job.id, { status })); onChange()
-    showToast(status === 'applied' ? 'Marked applied. Nice.' : 'Moved')
+    setError(null)
+    try {
+      setJob(await api.patchJob(job.id, { status })); onChange()
+      showToast(status === 'applied' ? 'Marked applied. Nice.' : 'Moved')
+    } catch (e) { setError(`Couldn't move this role. ${(e as Error).message}`) }
   }
   const link = job.resolved_url || job.url
   const fit = job.score_detail
@@ -94,7 +107,8 @@ export default function JobDetail({ id, tick = 0, onChange }: { id: string; tick
         <button className="btn pop" disabled={drafting || job.status === 'ineligible'} onClick={draft}>
           {drafting ? <><Spinner /> Drafting…</> : job.package ? 'Redraft' : 'Draft package'}</button>
       </div>
-      <ErrorBox error={error} />
+      {loadFailed}
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       {job.last_error && !drafting && <div className="note small">Last draft failed: {job.last_error}</div>}
 
       {job.package ? (
@@ -171,13 +185,23 @@ function ResumePanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void }) 
   const editing = mode === 'edit'
   const [bust, setBust] = useState(pkg.created)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [bankError, setBankError] = useState<string | null>(null)
   useEffect(() => { setT(pkg.tailored); setBust(pkg.created) }, [pkg])
-  useEffect(() => { if (editing && !bank) api.profile().then(setBank) }, [editing, bank])
+  useEffect(() => {
+    if (editing && !bank && !bankError) api.profile().then(setBank, e => setBankError((e as Error).message))
+  }, [editing, bank, bankError])
   const title = (entryId: string) => bank?.experience.find(e => e.id === entryId)?.title ?? entryId
 
   const save = async () => {
-    setBusy(true)
-    try { const j = await api.saveTailored(job.id, t); onSaved(j); setBust(Date.now()); setMode('preview') } finally { setBusy(false) }
+    setBusy(true); setError(null)
+    try { const j = await api.saveTailored(job.id, t); onSaved(j); setBust(Date.now()); setMode('preview') }
+    catch (e) { setError(`Couldn't re-render the resume; your edits are still here. ${(e as Error).message}`) } finally { setBusy(false) }
+  }
+  const fill = async () => {
+    setBusy(true); setError(null)
+    try { const j = await api.fill(job.id); onSaved(j); setBust(Date.now()) }
+    catch (e) { setError(`Couldn't fill the page. ${(e as Error).message}`) } finally { setBusy(false) }
   }
   return (
     <div className="stack" style={{ gap: 10 }}>
@@ -186,10 +210,11 @@ function ResumePanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void }) 
         {pkg.pages > 1 ? <span className="chip red">{pkg.pages} pages</span> : <span className="chip mint">1 page</span>}
         <span className="grow" />
         <button className="btn small" disabled={busy} title="Add back unused lines from your profile until the page is full. Free, no AI call."
-          onClick={async () => { setBusy(true); try { const j = await api.fill(job.id); onSaved(j); setBust(Date.now()) } finally { setBusy(false) } }}>
+          onClick={fill}>
           {busy ? <Spinner /> : 'Fill page'}</button>
         <a className="btn small" href={api.pdfUrl(job.id, bust)} target="_blank" rel="noreferrer">PDF ↗</a>
       </div>
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="tabs" style={{ marginTop: 0 }}>
         {(['preview', 'receipts', 'edit'] as const).map(m => (
           <button key={m} className={mode === m ? 'on' : ''} onClick={() => { if (m === 'edit') setT(pkg.tailored); setMode(m) }}>
@@ -199,6 +224,9 @@ function ResumePanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void }) 
       {pkg.tailored.notes.length > 0 && (
         <div className="note small">
           <ul style={{ margin: 0, paddingLeft: 18 }}>{pkg.tailored.notes.map((n, i) => <li key={i}>{n}</li>)}</ul></div>
+      )}
+      {editing && bankError && (
+        <LoadError what="your profile, so entries below show ids instead of titles" error={bankError} onRetry={() => setBankError(null)} />
       )}
       {mode === 'receipts' ? <Receipts tailored={pkg.tailored} /> : editing ? (
         <div className="card stack">
@@ -236,6 +264,7 @@ function AnswersPanel({ job }: { job: Job }) {
   const [answers, setAnswers] = useState(pkg.answers.answers.map(a => a.answer))
   const [savedQ, setSavedQ] = useState<Set<number>>(new Set())
   const [copied, setCopied] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
   useEffect(() => { setAnswers(pkg.answers.answers.map(a => a.answer)) }, [pkg])
   return (
     <div className="stack" style={{ gap: 10 }}>
@@ -248,6 +277,7 @@ function AnswersPanel({ job }: { job: Job }) {
         <div className="note small"><b>Only you can answer:</b>
           <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>{pkg.answers.gaps.map((g, i) => <li key={i}>{g}</li>)}</ul></div>
       )}
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
       <div className="card">
         {pkg.answers.answers.length === 0 && <p className="muted">No questions to answer for this posting.</p>}
         {pkg.answers.answers.map((a, i) => (
@@ -261,8 +291,10 @@ function AnswersPanel({ job }: { job: Job }) {
                 {copied === i ? 'Copied' : 'Copy'}</button>
               {a.source !== 'learned' && (
                 <button className="btn small ghost" disabled={savedQ.has(i)} onClick={async () => {
-                  await api.learn({ question: a.question, answer: answers[i] })
-                  setSavedQ(new Set(savedQ).add(i))
+                  try {
+                    await api.learn({ question: a.question, answer: answers[i] })
+                    setSavedQ(new Set(savedQ).add(i)); setError(null)
+                  } catch (e) { setError(`Couldn't save that answer for reuse. ${(e as Error).message}`) }
                 }}>{savedQ.has(i) ? 'Saved for reuse' : 'Save for reuse'}</button>
               )}
             </div>
@@ -275,11 +307,19 @@ function AnswersPanel({ job }: { job: Job }) {
 
 function Notes({ job }: { job: Job }) {
   const [notes, setNotes] = useState(job.notes)
+  const [error, setError] = useState<string | null>(null)
   useEffect(() => setNotes(job.notes), [job.id, job.notes])
+  const save = () => {
+    if (notes === job.notes) return
+    api.patchJob(job.id, { notes }).then(() => setError(null))
+      .catch(e => setError(`Couldn't save your notes (they are still in the box). ${(e as Error).message}`))
+  }
   return (
-    <label className="field">Notes
-      <textarea value={notes} placeholder="Referral, recruiter name, OA deadline…" onChange={e => setNotes(e.target.value)}
-        onBlur={() => notes !== job.notes && api.patchJob(job.id, { notes })} />
-    </label>
+    <>
+      <label className="field">Notes
+        <textarea value={notes} placeholder="Referral, recruiter name, OA deadline…" onChange={e => setNotes(e.target.value)} onBlur={save} />
+      </label>
+      <ErrorBox error={error} onDismiss={() => setError(null)} />
+    </>
   )
 }

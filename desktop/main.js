@@ -64,6 +64,10 @@ async function start() {
   let stderr = ''
   backend = spawn(cmd, args, { cwd, env: { ...process.env, JOBHUNT_TOKEN: token } })
   backend.stderr.on('data', d => { stderr = (stderr + d).slice(-4000) })
+  backend.on('error', e => {
+    dialog.showErrorBox('Job Hunt Agent could not start', `The backend could not be launched.\n\n${e.message}`)
+    app.quit()
+  })
   backend.on('exit', code => {
     if (code && !app.isQuitting) {
       dialog.showErrorBox('Job Hunt Agent stopped', `The backend exited (code ${code}).\n\n${stderr}`)
@@ -106,9 +110,22 @@ async function start() {
   await win.loadURL(origin + '/')
 }
 
-app.on('before-quit', () => {
-  app.isQuitting = true
-  if (backend && !backend.killed) backend.kill()
-})
+function stopBackend() {
+  if (backend && backend.exitCode === null && !backend.killed) backend.kill()
+}
+
+app.on('before-quit', () => { app.isQuitting = true; stopBackend() })
+process.on('exit', stopBackend)
 app.on('window-all-closed', () => app.quit())
-app.whenReady().then(start)
+
+// A second launch would start a second backend on the same database; focus the first window instead.
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!win) return
+    if (win.isMinimized()) win.restore()
+    win.focus()
+  })
+  app.whenReady().then(start)
+}

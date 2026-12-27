@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { api, type Job, type Status } from './api'
 
 export function TagInput({ value, onChange, placeholder }: {
@@ -32,8 +32,14 @@ export function TagInput({ value, onChange, placeholder }: {
 }
 
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
+  // A label passes clicks to its first control; when that is a button (a tag's ×), focus the text field instead.
+  const onClick = (e: MouseEvent<HTMLLabelElement>) => {
+    if (!(e.currentTarget.control instanceof HTMLButtonElement) || (e.target as HTMLElement).closest('button')) return
+    e.preventDefault()
+    e.currentTarget.querySelector<HTMLElement>('input, textarea, select')?.focus()
+  }
   return (
-    <label className="field">
+    <label className="field" onClick={onClick}>
       {label}
       {children}
       {hint && <span className="hint small">{hint}</span>}

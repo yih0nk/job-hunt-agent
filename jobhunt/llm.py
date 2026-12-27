@@ -10,12 +10,12 @@ import base64
 import contextvars
 import json
 import urllib.error
-import urllib.request
 from typing import Callable, Optional, TypeVar
 
 import anthropic
 from pydantic import BaseModel, ValidationError
 
+from . import net
 from .models import (AnswerSet, Entry, FitScore, Preferences, Profile, Settings,
                      SkillGroup, TailoredResume)
 
@@ -138,10 +138,12 @@ def _uses_local(settings: Settings, kind: str) -> bool:
 def _ollama(settings: Settings, path: str, body: Optional[dict] = None, timeout: int = 600) -> dict:
     url = settings.local_url.rstrip("/") + path
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+        with net.open_local(url, data, {"Content-Type": "application/json"}, timeout) as r:
+            return json.loads(net.read_body(r))
+    except net.BlockedURLError as e:
+        raise LLMError("The local model has to run on this computer. Set its address to "
+                       "http://localhost:11434 in Settings.") from e
     except urllib.error.HTTPError as e:
         raise LLMError(f"Local model error {e.code}: {e.read()[:200].decode('utf-8', 'replace')}") from e
     except (urllib.error.URLError, OSError) as e:

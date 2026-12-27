@@ -1,22 +1,26 @@
 import { useState } from 'react'
-import { api, type Job } from '../api'
+import { api, explain, type ApiError, type Job } from '../api'
+import { needsKey } from '../setup'
 import { copy, ErrorBox, money, Spinner } from '../ui'
 
 const CHANNEL_LABEL: Record<string, string> = { email: 'Email', linkedin: 'LinkedIn', x: 'X', other: 'Link' }
 
 /** Find real people tied to the role and draft a short note to each. Nothing is ever sent:
  *  links open in your browser or mail app and you write from there. */
-export default function Outreach({ job, onUpdate }: { job: Job; onUpdate: (j: Job) => void }) {
+export default function Outreach({ job, hasKey, onUpdate }: { job: Job; hasKey: boolean; onUpdate: (j: Job) => void }) {
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | ApiError | null>(null)
   const [copied, setCopied] = useState('')
   // Hide the previous result while a new search runs, so stale notes never look current.
   const o = busy ? null : job.outreach
   const run = async () => {
     setBusy(true); setError(null)
-    try { onUpdate(await api.outreach(job.id)) } catch (e) { setError(`Couldn't search for people. ${(e as Error).message}`) } finally { setBusy(false) }
+    try { onUpdate(await api.outreach(job.id)) } catch (e) { setError(explain("Couldn't search for people.", e)) } finally { setBusy(false) }
   }
-  const copyIt = (k: string, text: string) => { copy(text); setCopied(k); window.setTimeout(() => setCopied(''), 1200) }
+  const copyIt = async (k: string, text: string) => {
+    if (await copy(text)) { setCopied(k); window.setTimeout(() => setCopied(''), 1200) }
+    else setError("Couldn't copy that draft to the clipboard. Select the text and copy it by hand.")
+  }
   const first = (name: string) => name.split(' ')[0]
 
   return (
@@ -25,9 +29,10 @@ export default function Outreach({ job, onUpdate }: { job: Job; onUpdate: (j: Jo
         <h2>Reach out</h2>
         <p>A short note to a real person at {job.company} gets you read. Nothing is sent for you.</p>
         <span className="grow" />
-        <button className="btn small pop" disabled={busy} onClick={run}>
+        <button className="btn small pop" disabled={busy || !hasKey} onClick={run}>
           {busy ? <><Spinner /> Searching…</> : o ? 'Search again' : 'Find people'}</button>
       </div>
+      {!hasKey && <div className="small muted">{needsKey('search for people')} Outreach searches the web, which a local model can't do.</div>}
       <ErrorBox error={error} onDismiss={() => setError(null)} />
       {busy && <p className="small muted">Searching for the recruiter, the hiring manager, and engineers on the team. One to two minutes.</p>}
       {!o && !busy && (

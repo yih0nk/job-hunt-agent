@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
-import { api, type FitScore, type Job } from '../api'
+import { api, explain, type ApiError, type FitScore, type Job } from '../api'
+import { needsModel } from '../setup'
 import { ago, Avatar, ErrorBox, gapLabel, Kbd, LoadError, Spinner, Sticker, useHotkeys, useToast } from '../ui'
 import { useLoad } from '../useLoad'
 
@@ -11,13 +12,13 @@ type Undo = { job: Job; kind: 'skip' | 'later'; index: number } | null
 
 /** Focus review: one good-fit role at a time. Skip archives it, Later sends it to the
  *  back of the stack, Draft queues a package in the background and moves on. */
-export default function Review({ onChange, onExit }: { onChange: () => void; onExit: () => void }) {
+export default function Review({ canDraft, onChange, onExit }: { canDraft: boolean; onChange: () => void; onExit: () => void }) {
   const { data: queue, setData: setQueue, error: loadError, retry } = useLoad(() => api.jobs(['review']).then(js => js.filter(j => !j.package)))
   const [i, setI] = useState(0)
   const [out, setOut] = useState<Out>('')
   const [stats, setStats] = useState({ skipped: 0, drafted: 0, later: 0 })
   const [undo, setUndo] = useState<Undo>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | ApiError | null>(null)
   const [toast, showToast] = useToast()
 
   const job = queue?.[i]
@@ -53,12 +54,12 @@ export default function Review({ onChange, onExit }: { onChange: () => void; onE
     })
   }
   const draft = () => {
-    if (!job || out) return
+    if (!job || out || !canDraft) return
     advance('out-right', () => {
       api.draftLater(job.id).then(() => { onChange(); showToast(`Drafting ${job.company}. It will be in Ready.`) })
         .catch(e => {
           setStats(s => ({ ...s, drafted: s.drafted - 1 }))
-          setError(`Couldn't start drafting ${job.company}; it is still in your inbox. ${(e as Error).message}`)
+          setError(explain(`Couldn't start drafting ${job.company}; it is still in your inbox.`, e))
         })
       setUndo(null)  // drafting starts right away; no undo
       setStats(s => ({ ...s, drafted: s.drafted + 1 }))
@@ -146,16 +147,17 @@ export default function Review({ onChange, onExit }: { onChange: () => void; onE
                 </details>
               </>
             )}
-            {job.last_error && <div className="note small" style={{ marginTop: 14 }}>Last draft failed: {job.last_error}</div>}
+            {job.last_error && <div className="note small" style={{ marginTop: 14 }}>Last error: {job.last_error}</div>}
           </div>
           <div className="review-actions">
             <button className="btn" onClick={skip}><Kbd>←</Kbd> Skip</button>
             <button className="btn" onClick={later}><Kbd>↓</Kbd> Later</button>
             <button className="btn" onClick={open}>Posting ↗</button>
-            <button className="btn pop" onClick={draft}><Kbd>→</Kbd> Draft package</button>
+            <button className="btn pop" disabled={!canDraft} onClick={draft}><Kbd>→</Kbd> Draft package</button>
           </div>
           <p className="small muted" style={{ marginTop: 14 }}>
-            {undo ? <>Pressed the wrong one? <button className="btn link" onClick={doUndo}>Undo</button></> : 'Drafts run in the background while you keep going.'}
+            {undo ? <>Pressed the wrong one? <button className="btn link" onClick={doUndo}>Undo</button></>
+              : canDraft ? 'Drafts run in the background while you keep going.' : needsModel('drafting')}
           </p>
         </>
       ) : (

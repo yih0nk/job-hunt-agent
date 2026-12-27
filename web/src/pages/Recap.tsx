@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { toBlob, toPng } from 'html-to-image'
-import { api, type Recap } from '../api'
+import { api, explain, type ApiError, type Recap } from '../api'
+import { needsModel } from '../setup'
 import { ErrorBox, LoadError, Spinner } from '../ui'
 import { useLoad } from '../useLoad'
 
@@ -29,14 +30,14 @@ function readLines(r: Recap): string[] {
 
 /** The shareable season card, shaped like a ticket: itemized stub, a one-line read, and the
  *  mascot. Counts only unless company names are switched on. */
-export default function RecapPage() {
+export default function RecapPage({ canScore }: { canScore: boolean }) {
   const { data: r, error: loadError, retry } = useLoad(api.recap)
   const [names, setNames] = useState(false)
   const [roast, setRoast] = useState('')
   const [pick, setPick] = useState(0)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | ApiError | null>(null)
   const card = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
 
@@ -96,7 +97,7 @@ export default function RecapPage() {
   }
   const harder = async () => {
     setBusy(true); setError(null)
-    try { setRoast((await api.roast()).roast) } catch (e) { setError(`Couldn't get a roast. ${(e as Error).message}`) } finally { setBusy(false) }
+    try { setRoast((await api.roast()).roast) } catch (e) { setError(explain("Couldn't get a roast.", e)) } finally { setBusy(false) }
   }
   const items: [string, number | string][] = [
     ['ROLES FOUND', r.roles_found], ['SCORED', r.scored], ['GOOD FITS', r.good_fits],
@@ -115,7 +116,8 @@ export default function RecapPage() {
         <div className="row">
           <label className="check small"><input type="checkbox" checked={names} onChange={e => setNames(e.target.checked)} />Show company names</label>
           <button className="btn" onClick={() => { setRoast(''); setPick(p => p + 1) }}>Another line</button>
-          <button className="btn" disabled={busy} onClick={harder}>{busy ? <Spinner /> : 'Roast me'}</button>
+          <button className="btn" disabled={busy || !canScore} title={canScore ? undefined : needsModel('Roast me')}
+            onClick={harder}>{busy ? <Spinner /> : 'Roast me'}</button>
           <button className="btn" onClick={copyImg}>Copy image</button>
           <button className="btn pop" onClick={save}>Save PNG</button>
         </div>

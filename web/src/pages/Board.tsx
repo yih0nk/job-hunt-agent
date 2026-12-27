@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, type Job, type Status, type TrackerPreview, type TrackerRow } from '../api'
+import { api, type AppState, type Job, type Status, type TrackerPreview, type TrackerRow } from '../api'
 import JobDetail from '../components/JobDetail'
 import { Avatar, ErrorBox, LoadError, Spinner, StatusPill, useToast } from '../ui'
 
@@ -52,7 +52,7 @@ function ImportPanel({ preview, onApply, onCancel, busy }: {
   )
 }
 
-export default function Board({ tick, onChange }: { tick: number; onChange: () => void }) {
+export default function Board({ tick, state, onChange }: { tick: number; state: AppState; onChange: () => void }) {
   const [jobs, setJobs] = useState<Job[] | null>(null)
   const [open, setOpen] = useState<string | null>(null)
   const [over, setOver] = useState<Status | null>(null)
@@ -70,7 +70,7 @@ export default function Board({ tick, onChange }: { tick: number; onChange: () =
   const pickFile = async (f: File | undefined) => {
     if (!f) return
     setImportBusy(true); setError(null); setPreview(null)
-    try { setPreview(await api.importTracker(f)) } catch (e) { setError(`Couldn't import that file. ${(e as Error).message}`) } finally {
+    try { setPreview(await api.importTracker(f)) } catch (e) { setError(`That file wasn't imported. ${(e as Error).message}`) } finally {
       setImportBusy(false); if (fileRef.current) fileRef.current.value = ''
     }
   }
@@ -113,7 +113,7 @@ export default function Board({ tick, onChange }: { tick: number; onChange: () =
     return (
       <div>
         <div style={{ padding: '18px 30px 0' }}><button className="btn small" onClick={() => { setOpen(null); void load() }}>← Tracker</button></div>
-        <JobDetail id={open} onChange={() => { void load(); onChange() }} />
+        <JobDetail id={open} state={state} onChange={() => { void load(); onChange() }} />
       </div>
     )
   }

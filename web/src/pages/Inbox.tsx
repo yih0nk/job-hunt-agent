@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, type AppState, type Job, type Status } from '../api'
+import { api, explain, type ApiError, type AppState, type Job, type Status } from '../api'
 import JobDetail from '../components/JobDetail'
-import { Avatar, ErrorBox, Field, JobChips, Kbd, LoadError, Spinner, Sticker, useHotkeys, useToast } from '../ui'
+import { needsModel } from '../setup'
+import { Avatar, CapLink, ErrorBox, Field, JobChips, Kbd, LoadError, Spinner, Sticker, useHotkeys, useToast } from '../ui'
 
 const TABS: [string, Status[]][] = [
   ['Good fit', ['review']],
@@ -12,16 +13,17 @@ const TABS: [string, Status[]][] = [
   ['Archived', ['archived']],
 ]
 
-export default function Inbox({ tick, counts, onChange, onReview, startTab = 0 }: {
-  tick: number; counts: AppState['counts']; onChange: () => void; onReview: () => void; startTab?: number
+export default function Inbox({ tick, state, onChange, onReview, startTab = 0 }: {
+  tick: number; state: AppState; onChange: () => void; onReview: () => void; startTab?: number
 }) {
+  const counts = state.counts
   const [tab, setTab] = useState(startTab)
   const [jobs, setJobs] = useState<Job[] | null>(null)
   const [sel, setSel] = useState<string | null>(null)
   const [q, setQ] = useState('')
   const [adding, setAdding] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)   // the last failed action; stays until dismissed
+  const [error, setError] = useState<string | ApiError | null>(null)   // the last failed action; stays until dismissed
   const [moved, setMoved] = useState<{ id: string; company: string } | null>(null)   // a role just sent to drafting
   const [toast, showToast] = useToast()
   const filterRef = useRef<HTMLInputElement>(null)
@@ -64,15 +66,16 @@ export default function Inbox({ tick, counts, onChange, onReview, startTab = 0 }
   }
   const draft = async () => {
     if (!current || current.status === 'drafting') return
+    if (!state.can_draft) { setError(needsModel('drafting')); return }
     try {
       await api.draftLater(current.id)
       drafted(current)
       await load(); onChange()
-    } catch (e) { setError(`Couldn't start drafting ${current.company}. ${(e as Error).message}`) }
+    } catch (e) { setError(explain(`Couldn't start drafting ${current.company}.`, e)) }
   }
   const [link, setLink] = useState('')
   const [importing, setImporting] = useState(false)
-  const [importError, setImportError] = useState<string | null>(null)
+  const [importError, setImportError] = useState<Error | null>(null)
   const importLink = useCallback(async (raw: string) => {
     const url = raw.trim()
     if (!url || importing) return
@@ -83,8 +86,8 @@ export default function Inbox({ tick, counts, onChange, onReview, startTab = 0 }
       showToast(`Added ${j.company}. Scoring…`)
       setTab(2); setSel(j.id); onChange()
       api.score(j.id).then(() => { void load(); onChange() })
-        .catch(e => setError(`Added ${j.company}, but couldn't score it. ${(e as Error).message}`))
-    } catch (e) { setImportError((e as Error).message) } finally { setImporting(false) }
+        .catch(e => setError(explain(`Added ${j.company}, but couldn't score it.`, e)))
+    } catch (e) { setImportError(e as Error) } finally { setImporting(false) }
   }, [importing, onChange, showToast, load])
   // Paste a job URL anywhere in the inbox (outside a text field) to add it.
   useEffect(() => {
@@ -111,8 +114,8 @@ export default function Inbox({ tick, counts, onChange, onReview, startTab = 0 }
               placeholder="Paste any job link: Greenhouse, Workday, LinkedIn…" aria-label="Job link" />
             <button className="btn small pop" disabled={importing || !link.trim()}>{importing ? <Spinner /> : 'Add'}</button>
           </form>
-          {importError && <div className="small" style={{ color: 'var(--red)', marginTop: 6 }}>{importError}{' '}
-            <button className="btn link small" onClick={() => setAdding(true)}>Add by hand</button></div>}
+          {importError && <div className="small" style={{ color: 'var(--red)', marginTop: 6 }}>{importError.message}{' '}
+            <button className="btn link small" onClick={() => setAdding(true)}>Add by hand</button> <CapLink error={importError} link /></div>}
           {error && <div className="small" style={{ marginTop: 8 }}><ErrorBox error={error} onDismiss={() => setError(null)} /></div>}
           {moved && tab !== 1 && (
             <div className="ok small row" style={{ marginTop: 8 }} role="status">
@@ -126,12 +129,13 @@ export default function Inbox({ tick, counts, onChange, onReview, startTab = 0 }
           {noJd.length > 0 && (
             <div className="note small" style={{ marginTop: 10 }}>
               {noJd.length} role{noJd.length > 1 ? 's were' : ' was'} scored from the title alone.{' '}
-              <button className="btn link small" disabled={rescoring} onClick={async () => {
+              <button className="btn link small" disabled={rescoring || !state.can_score}
+                title={state.can_score ? undefined : needsModel('scoring')} onClick={async () => {
                 setRescoring(true)
                 try {
                   await api.rescore(noJd.map(j => j.id))
                   setError(null); showToast(`Re-scoring ${noJd.length} roles in the background`)
-                } catch (e) { setError(`Couldn't start re-scoring. ${(e as Error).message}`) } finally { setRescoring(false) }
+                } catch (e) { setError(explain("Couldn't start re-scoring.", e)) } finally { setRescoring(false) }
               }}>Re-score them</button>
             </div>
           )}
@@ -178,7 +182,7 @@ export default function Inbox({ tick, counts, onChange, onReview, startTab = 0 }
       </div>
       <div className="detail">
         {adding ? <AddJob onAdded={id => { setAdding(false); setTab(2); setSel(id); onChange() }} onCancel={() => setAdding(false)} />
-          : sel ? <JobDetail id={sel} tick={tick} onChange={() => { void load(); onChange() }} onDrafted={drafted} />
+          : sel ? <JobDetail id={sel} tick={tick} state={state} onChange={() => { void load(); onChange() }} onDrafted={drafted} />
             : <div className="empty">{loadError ? '' : 'Pick a role on the left.'}</div>}
       </div>
       {toast}

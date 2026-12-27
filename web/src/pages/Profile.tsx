@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { api, uid, type Entry, type EntryKind, type Profile } from '../api'
+import { api, explain, uid, type ApiError, type Entry, type EntryKind, type Profile } from '../api'
+import { needsKey } from '../setup'
 import { ErrorBox, Field, LoadError, ResumePreview, Spinner, TagInput } from '../ui'
 import { useLoad } from '../useLoad'
 
@@ -59,10 +60,10 @@ function EntryEditor({ entry, onChange, onRemove }: { entry: Entry; onChange: (e
   )
 }
 
-export default function ProfilePage() {
+export default function ProfilePage({ hasKey }: { hasKey: boolean }) {
   const { data: p, setData: setP, error: loadError, retry } = useLoad(api.profile)
   const [saved, setSaved] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | ApiError | null>(null)
   const [busy, setBusy] = useState(false)
   const [bust, setBust] = useState(0)
   const [showPdf, setShowPdf] = useState(false)
@@ -77,7 +78,7 @@ export default function ProfilePage() {
   const reimport = async (f: File | undefined) => {
     if (!f || !confirm('Replace your experience bank with this resume? Unsaved edits are lost.')) return
     setBusy(true); setError(null)
-    try { change(await api.importResume(f)) } catch (e) { setError(`Couldn't import that resume. ${(e as Error).message}`) } finally { setBusy(false) }
+    try { change(await api.importResume(f)) } catch (e) { setError(explain("Couldn't import that resume.", e)) } finally { setBusy(false) }
   }
 
   const linkHost = (u: string) => u.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0]
@@ -90,8 +91,10 @@ export default function ProfilePage() {
       <div className="page-head">
         <div><h1>Profile</h1><p>Your experience bank. Tailored resumes only ever draw from what's here.</p></div>
         <div className="row">
-          <label className="btn small ghost">{busy ? <Spinner /> : 'Re-import'}
-            <input type="file" accept=".pdf,.txt,.md,.tex" hidden onChange={e => reimport(e.target.files?.[0])} /></label>
+          {hasKey ? (
+            <label className="btn small ghost">{busy ? <Spinner /> : 'Re-import'}
+              <input type="file" accept=".pdf,.txt,.md,.tex" hidden onChange={e => reimport(e.target.files?.[0])} /></label>
+          ) : <button className="btn small ghost" disabled title={needsKey('import a resume file')}>Re-import</button>}
           <button className="btn small ghost" onClick={() => { setShowPdf(s => !s); setBust(b => b + 1) }}>
             {showPdf ? 'Hide preview' : 'Preview'}</button>
           {saved ? <span className="saved-note">All changes saved</span>

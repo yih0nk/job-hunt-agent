@@ -26,7 +26,7 @@ from . import __version__, llm, logos, logs, pipeline
 from . import jd
 from .jd import resolve
 from .filters import job_id
-from .models import LearnedAnswer, Preferences, Profile, Settings, Source
+from .models import AnswerSet, LearnedAnswer, Preferences, Profile, Settings, Source
 from . import keystore
 from .models import TailoredResume
 from .paths import data_dir, resource_dir
@@ -584,6 +584,16 @@ def edit_tailored(jid: str, tailored: dict = Body(...)):
     if not j or not j.get("package"):
         raise HTTPException(404, "No package for this job")
     return pipeline.rerender(store, jid, tailored)
+
+
+@app.put("/api/jobs/{jid}/answers")
+def edit_answers(jid: str, answers: AnswerSet):
+    """User edited the drafted answers in the UI: keep their version in the package."""
+    j = store.job(jid)
+    if not j or not j.get("package"):
+        raise HTTPException(404, "No package for this job")
+    store.update_job(jid, package={**j["package"], "answers": answers.model_dump()})
+    return store.job(jid)
 
 
 @app.get("/api/jobs/{jid}/resume.pdf")

@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { api, type AppState, type SettingsPatch, type SettingsView, type Usage } from '../api'
-import { ErrorBox, Field, money, Spinner } from '../ui'
+import { useEffect, useRef, useState } from 'react'
+import { api, type AppState, type SettingsPatch, type SettingsView } from '../api'
+import { ErrorBox, Field, LoadError, money, Spinner } from '../ui'
+import { useLoad } from '../useLoad'
 import { MODELS } from './Onboarding'
 
 const KIND_LABEL: Record<string, string> = {
@@ -19,27 +20,29 @@ function ModelSelect({ value, onChange }: { value: string; onChange: (v: string)
 export default function SettingsPage({ state, onChange, onRerunSetup }: {
   state: AppState; onChange: () => void; onRerunSetup: () => void
 }) {
-  const [s, setS] = useState<SettingsView | null>(null)
-  const [usage, setUsage] = useState<Usage | null>(null)
+  const { data: s, setData: setS, error: loadError, retry } = useLoad(api.settings)
+  const { data: usage, error: usageError, retry: retryUsage } = useLoad(api.usage)
   const [key, setKey] = useState('')
   const [msg, setMsg] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  useEffect(() => {
-    api.settings().then(setS)
-    api.usage().then(setUsage)
-  }, [])
-  if (!s) return <div className="page"><Spinner /></div>
+  const errorRef = useRef<HTMLDivElement>(null)
+  // Saves happen in every card, but the error shows in the first one: bring it into view.
+  useEffect(() => { if (error) errorRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) }, [error])
+  if (!s) return <div className="page">{loadError ? <LoadError what="your settings" error={loadError} onRetry={retry} /> : <Spinner />}</div>
 
   const save = async (patch: SettingsPatch) => {
     setBusy(true); setError(null); setMsg(null)
+    let stored = false
     try {
-      setS(await api.saveSettings(patch))
+      setS(await api.saveSettings(patch)); stored = true
       if (patch.api_key !== undefined || patch.model || patch.score_model) { await api.testKey(); setMsg('Key and models work.') }
       else setMsg('Saved.')
       setKey('')
       onChange()
-    } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    } catch (e) {
+      setError(`${stored ? 'Saved, but the key check failed.' : "Couldn't save that setting."} ${(e as Error).message}`)
+    } finally { setBusy(false) }
   }
 
   return (
@@ -71,7 +74,7 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
         </div>
         {busy && <Spinner />}
         {msg && <div className="ok">{msg}</div>}
-        <ErrorBox error={error} />
+        {error && <div ref={errorRef}><ErrorBox error={error} onDismiss={() => setError(null)} /></div>}
       </div>
 
       <LocalModel s={s} save={save} />
@@ -91,7 +94,7 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
 
       <div className="card stack">
         <h2>Spend</h2>
-        {!usage ? <Spinner /> : (
+        {usageError ? <LoadError what="your spend" error={usageError} onRetry={retryUsage} /> : !usage ? <Spinner /> : (
           <>
             <div className="grid3">
               <div><div className="small muted">Today</div><div className="score" style={{ textAlign: 'left' }}>{money(usage.today)}</div></div>

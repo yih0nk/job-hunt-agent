@@ -20,7 +20,7 @@ from .models import TailoredResume
 from .paths import packages_dir
 from .resume import build_data, page_count, render_pdf, wrapped_bullets
 from .sources import fetch_source
-from .store import Store
+from .store import Store, parse_doc
 
 
 @dataclass
@@ -383,7 +383,7 @@ def refill(store: Store, job_id_: str) -> dict:
     """Re-fit an existing package to one full page without another Claude call."""
     job = store.job(job_id_)
     pkg = job["package"]
-    t = TailoredResume.model_validate(pkg["tailored"])
+    t = parse_doc(TailoredResume, pkg["tailored"], "tailored resume")
     pdf, pages = fit_page(store.profile(), t, Path(pkg["pdf"]))
     pkg.update(tailored=t.model_dump(), pages=pages)
     store.update_job(job_id_, package=pkg)

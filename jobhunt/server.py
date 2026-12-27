@@ -30,7 +30,7 @@ from .paths import data_dir, resource_dir
 from .resume import build_data, render_pdf, render_png
 from . import tracker
 from .sources import PRESETS, detect_source, probe_source
-from .store import STATUSES, Store
+from .store import STATUSES, DocError, Store, parse_doc
 
 TOKEN = os.environ.get("JOBHUNT_TOKEN") or secrets.token_urlsafe(24)
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
@@ -93,6 +93,11 @@ async def spend_cap_reached(_request: Request, e: llm.SpendCapError):
                          "per": e.per}, status_code=402)
 
 
+@app.exception_handler(DocError)
+async def unreadable_doc(_request: Request, e: DocError):
+    return JSONResponse({"error": "unreadable_doc", "doc": e.doc, "detail": str(e)}, status_code=500)
+
+
 def _llm_errors(fn):
     try:
         return fn()
@@ -111,15 +116,23 @@ def health():
 
 @app.get("/api/state")
 def state():
-    profile, settings = store.profile(), store.settings()
+    docs, doc_errors = {}, []
+    for key, read in (("profile", store.profile), ("settings", store.settings), ("preferences", store.preferences)):
+        try:
+            docs[key] = read()
+        except DocError as e:        # the app still opens, and can say which saved document is the problem
+            docs[key] = None
+            doc_errors.append({"doc": key, "detail": str(e)})
+    profile, settings, prefs = docs["profile"], docs["settings"], docs["preferences"]
     return {
-        "has_key": bool(settings.api_key),
-        "has_profile": bool(profile.name and profile.experience),
-        "has_sources": any(s.enabled for s in store.preferences().sources),
+        "has_key": bool(settings and settings.api_key),
+        "has_profile": bool(profile and profile.name and profile.experience),
+        "has_sources": bool(prefs and any(s.enabled for s in prefs.sources)),
         "counts": store.counts(),
         "last_run": store.last_run(),
         "progress": pipeline.progress.as_dict(),
         "data_dir": str(data_dir()),
+        "doc_errors": doc_errors,
     }
 
 
@@ -550,7 +563,7 @@ def job_png(jid: str, page: int = 0):
     j = store.job(jid)
     if not j or not j.get("package"):
         raise HTTPException(404, "No package for this job")
-    t = TailoredResume.model_validate(j["package"]["tailored"])
+    t = parse_doc(TailoredResume, j["package"]["tailored"], "tailored resume")
     return _png(render_png(build_data(store.profile(), t)), page)
 
 

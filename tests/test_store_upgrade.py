@@ -77,6 +77,46 @@ def test_interrupted_upgrade_resumes(tmp_path):
     assert _backups(tmp_path)[0].name.endswith("-v1.db")
 
 
+def test_last_release_gains_the_agent_trace(tmp_path):
+    """Version 4, the schema before agents: its runs and jobs survive, and the trace table and run mode appear."""
+    path = tmp_path / "v4.db"
+    c = sqlite3.connect(path)
+    c.row_factory = sqlite3.Row
+    for step in store_mod.MIGRATIONS[:4]:
+        step(c)
+    c.execute("PRAGMA user_version = 4")
+    c.execute("INSERT INTO jobs(id, company, title, first_seen, updated_at) VALUES('j1', 'Acme', 'SWE', 1, 1)")
+    c.execute("INSERT INTO runs(started, finished, summary) VALUES(1, 2, ?)", (json.dumps({"drafted": 1, "cost": 0.5}),))
+    c.execute("INSERT INTO docs(key, body) VALUES('settings', ?)", (json.dumps({"model": "claude-opus-5", "spend_cap_usd": 3.0}),))
+    c.commit()
+    c.close()
+    assert "mode" not in _columns(path, "runs") and _columns(path, "run_events") == set()
+    st = Store(path)
+    assert st.schema_version() == LATEST == 6
+    assert _columns(path, "run_events") == {"id", "run_id", "seq", "ts", "agent", "job_id", "type", "summary", "cost"}
+    run = st.last_run()
+    assert (run["mode"], run["summary"]) == ("quick", {"drafted": 1, "cost": 0.5}) and st.job("j1")["company"] == "Acme"
+    assert st.settings().run_mode == "agents" and st.settings().spend_cap_usd == 3.0     # the new setting takes its default
+    assert st.add_event(run["id"], "lead", "agent_start", "Lead started") == 1
+    assert st.add_event(run["id"], "matcher", "tool_call", "Reading the posting", "j1", 0.01) == 2
+    assert st.add_event(0, "applier", "agent_start", "Applier started", "j1") == 1       # each run counts from 1
+    assert [(e["seq"], e["agent"], e["job_id"]) for e in st.events(run["id"])] == [(1, "lead", None), (2, "matcher", "j1")]
+    assert st.start_run("agents") == 2 and st.last_run()["mode"] == "agents"
+    backups = _backups(tmp_path)
+    assert len(backups) == 1 and backups[0].name.endswith("-v4.db") and "mode" not in _columns(backups[0], "runs")
+    st.conn.close()
+    assert Store(path).schema_version() == LATEST and len(_backups(tmp_path)) == 1       # a second open changes nothing
+
+
+def test_old_traces_are_pruned(store):
+    for n in range(store_mod.EVENT_RUNS_KEPT + 2):
+        store.add_event(store.start_run("agents"), "lead", "agent_start", "Lead started")
+    store.add_event(0, "applier", "agent_start", "Applier started", "j1")
+    store.prune_events()
+    kept = {r["run_id"] for r in store._q("SELECT DISTINCT run_id FROM run_events")}
+    assert kept == {0, *range(3, store_mod.EVENT_RUNS_KEPT + 3)}                         # the newest runs, and work outside runs
+
+
 def test_newer_database_is_refused_and_left_alone(tmp_path):
     path = tmp_path / "future.db"
     _legacy(path)

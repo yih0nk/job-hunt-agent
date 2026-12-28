@@ -336,6 +336,8 @@ label.check.top { align-items: flex-start; gap: 9px; }
 .trace-row.end .what { font-weight: 600; }
 .trace-row.bad { background: color-mix(in srgb, var(--red) 14%, var(--panel)); }
 .trace-none { padding: 18px 12px; text-align: center; }
+details.fold .trace { max-height: 320px; }
+details.fold .trace-row { grid-template-columns: 128px 74px 1fr; }
 
 /* --- resume receipts -------------------------------------------------------------- */
 .receipt-head { display: flex; gap: 12px; align-items: center; border: var(--border); border-radius: var(--radius);

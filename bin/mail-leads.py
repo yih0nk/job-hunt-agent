@@ -30,12 +30,11 @@ Usage:
 import argparse, datetime as dt, importlib.util, json, re, sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state"
-
-_spec = importlib.util.spec_from_file_location("poll_repo", ROOT / "bin" / "poll-repo.py")
+BIN = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("poll_repo", BIN / "poll-repo.py")
 pr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pr)
+DATA, STATE = pr.DATA, pr.STATE   # data folder, resolved once in bin/datadir.py
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 URLDEFENSE = re.compile(r"https://urldefense\.com/v3/__(.+?)__;.*$")
@@ -91,13 +90,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["seen", "add"])
     ap.add_argument("--config", default="config/preferences.yaml")
-    ap.add_argument("--list", default="SWEList", help="Which Listings sublabel the email is from.")
+    ap.add_argument("--list", default="SWEList", help="Which sublabel of --label the email is from.")
+    ap.add_argument("--label", default="Listings", help="Mail label the job-listing emails are filed under.")
     ap.add_argument("--date", help="Email date, YYYY-MM-DD (stands in for the posting age).")
     ap.add_argument("--msg", help="Gmail message id; recorded so each email is ingested once.")
     ap.add_argument("--max-age-days", type=float, default=None)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
+    pr.datadir.require(DATA, pr.MODE)
     STATE.mkdir(exist_ok=True)
     mail_seen_path = STATE / "mail-seen.json"
     mail_seen = json.loads(mail_seen_path.read_text()) if mail_seen_path.exists() else {}
@@ -111,10 +112,10 @@ def main():
         print(json.dumps({"already_ingested": args.msg, **mail_seen[args.msg]}))
         return
 
-    prefs = pr.load_yaml(ROOT / args.config)
+    prefs = pr.load_yaml(DATA / args.config)
     age_days = float((dt.date.today() - dt.date.fromisoformat(args.date)).days)
     leads = parse_leads(sys.stdin.read())
-    source = f"gmail:Listings/{args.list}"
+    source = f"gmail:{args.label}/{args.list}"
     counts = {k: 0 for k in ("in_feed", "filtered", "tracked", "seen", "aged_out", "new")}
     new_rows = []
 

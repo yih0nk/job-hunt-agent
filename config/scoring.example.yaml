@@ -1,0 +1,27 @@
+# Template for config/scoring.yaml in your data folder. The Matcher fills each component in
+# by reading the JD against the candidate profile. Every score returns its sub-scores + a
+# one-line why. Edit the weights to change how roles are ranked. Weights should sum to 100.
+
+weights:
+  role_type: 30      # Match to preferences.role_types. Exact=full, adjacent=partial.
+  tech_overlap: 25   # Share of the JD's named stack the candidate actually has.
+  eligibility: 20    # Right term and level, location, work authorization workable.
+  level_fit: 15      # Seniority the JD asks for vs. the candidate's education and experience.
+  domain: 10         # Bonus for the candidate's genuine strengths + preferred company types.
+
+# What the number does. Tune after the first real run.
+thresholds:
+  auto_draft: 70     # >= this  -> Applier drafts a full package for review.
+  review: 55         # 55..69   -> listed in the daily report as "review manually".
+                     # < 55     -> dropped (still logged in state, not surfaced).
+
+# Hard gates: if ANY is true, the role is flagged INELIGIBLE and the score is void.
+# No package is built. Add your own in plain language; the Matcher reads them as written.
+hard_gates:
+  - "Company or role falls in preferences.excluded_categories, or matches exclude_companies / defense_companies / exclude_role_keywords"
+  - "JD requires a citizenship, residency status or clearance the candidate does not hold (profile.work_authorization)"
+  - "JD contains wording listed in profile.work_authorization.ineligible_if_jd_says"
+  - "Role level or type does not match preferences.term"
+  - "Term is not the target term (preferences.target_term)"
+  - "Location is outside preferences.locations (allowlist when set, otherwise accept). A multi-site posting passes if any allowed site is offered."
+# NOT a hard gate: a posting that is old but still open. Only CLOSED postings are dropped.

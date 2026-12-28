@@ -9,12 +9,16 @@ persist in state/seen.json; brand-new roles are appended to state/queue.jsonl.
 Usage:
     python3 bin/poll-repo.py --config config/preferences.yaml
 Stdlib HTTP only; needs PyYAML for config parsing.
+config/ and state/ live in the data folder (see bin/datadir.py).
 """
 import argparse, datetime as dt, hashlib, json, os, re, ssl, sys, urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import datadir
+
+DATA, MODE = datadir.resolve()
+STATE = DATA / "state"
 
 def ssl_ctx():
     """Portable CA context: prefer certifi (fixes python.org builds with no CA bundle)."""
@@ -226,7 +230,7 @@ US_STATES = {  # abbreviation -> name
     "SD": "south dakota", "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont",
     "VA": "virginia", "WA": "washington", "WV": "west virginia", "WI": "wisconsin",
     "WY": "wyoming", "DC": "district of columbia"}
-# States that contain an accepted metro (or border one): never "obviously out".
+# Soft rule default for `locations.ok_states`: states never treated as "obviously out".
 OK_STATES = {"CA", "WA", "NY", "NJ"}
 FOREIGN = ["united kingdom", "uk", "london", "england", "ireland", "dublin", "germany",
            "berlin", "munich", "france", "paris", "netherlands", "amsterdam", "rotterdam",
@@ -242,7 +246,7 @@ FOREIGN = ["united kingdom", "uk", "london", "england", "ireland", "dublin", "ge
 AMBIGUOUS = re.compile(r"locations|multiple|various|several|anywhere|remote|hybrid|"
                        r"united states|\busa?\b|north america|nationwide|tbd|flexible", re.I)
 
-def loc_obviously_out(loc, accept_canada=True, accept_all_us=False):
+def loc_obviously_out(loc, accept_canada=True, accept_all_us=False, ok_states=OK_STATES):
     """True only when the location names places and ALL of them are outside the
     accepted area. Empty, truncated, multi-site, or unparseable cells return False.
     accept_all_us: every US state counts as accepted (only foreign places drop)."""
@@ -254,7 +258,7 @@ def loc_obviously_out(loc, accept_canada=True, accept_all_us=False):
     found_out, found_ok = False, False
     for ab, name in US_STATES.items():
         if re.search(r"(?<![A-Za-z])" + ab + r"(?![A-Za-z])", loc) or name in loc_l:
-            if accept_all_us or ab in OK_STATES:
+            if accept_all_us or ab in ok_states:
                 found_ok = True
             else:
                 found_out = True
@@ -264,8 +268,8 @@ def loc_obviously_out(loc, accept_canada=True, accept_all_us=False):
     return found_out and not found_ok
 
 # --- Location allowlist (2026-10-14) -------------------------------------------
-# Yihan: only all of CA and WA, plus the NYC, Boston, Chicago, Austin and Dallas metros.
-# US-remote and Canada still pass. A multi-city cell passes if ANY city is allowed.
+# Strict mode: only the states, metros and aliases named in `locations.allowlist`, plus
+# US-remote and Canada unless switched off. A multi-city cell passes if ANY city is allowed.
 # Enabled by `locations.allowlist` in preferences.yaml (replaces accept_all_us).
 # Each metro city carries its state so "Cambridge, UK", "Arlington, VA", "Burlington, VT"
 # and "Lexington, KY" don't sneak in. A metro city named with no state at all is trusted.
@@ -297,7 +301,7 @@ METROS = {
                       "allen", "mckinney", "lewisville", "westlake", "farmers branch",
                       "garland", "denton", "southlake", "roanoke"], [], {}),
 }
-# Short aliases that only ever mean an allowed place.
+# Default for `locations.allowlist.aliases`: short names that are always accepted.
 ALLOWED_ALIASES = ["SF", "LA", "NYC", "DFW", "Bay Area", "Silicon Valley", "SoCal"]
 CANADA = re.compile(r"canada|\b(on|bc|qc|ab)\b|ontario|british columbia|quebec|alberta|"
                     r"toronto|vancouver|waterloo|montreal|ottawa|calgary", re.I)
@@ -354,7 +358,7 @@ def loc_allowed(loc, allow):
     if allow.get("us_remote", True) and REMOTE.search(loc) and \
             (not foreign_named(loc) or re.search(r"united states|\bus\b|\busa\b", loc, re.I)):
         return True
-    if loc_match(loc, ALLOWED_ALIASES):
+    if loc_match(loc, allow.get("aliases", ALLOWED_ALIASES)):
         return True
     dc = bool(DC.search(loc))
     loc = DC.sub(" ", loc)
@@ -404,7 +408,8 @@ def matches(row, prefs):
     if loc_match(row["location"], accept):
         return True
     if loc_obviously_out(row["location"], prefs["locations"].get("accept_canada", True),
-                         prefs["locations"].get("accept_all_us", False)):
+                         prefs["locations"].get("accept_all_us", False),
+                         set(prefs["locations"].get("ok_states", OK_STATES))):
         return False
     return True
 
@@ -533,13 +538,15 @@ def load_applied(tracker_path):
     """Parse a markdown tracker into a list of (company_norm, role_tokens).
 
     Column positions come from each table's header row, so both layouts work:
-    the authoritative wiki/career tracker (| # | Company | Role | ...) and the
+    the submitted-applications tracker (| # | Company | Role | ...) and the
     packages tracker (| Company | Role | ...). role_tokens is None when the
     tracker doesn't know the role (e.g. a generic confirmation email), which
     is_tracked treats as matching every role at that company.
     """
     applied = []
     p = os.path.expanduser(tracker_path)
+    if not os.path.isabs(p):          # relative paths live in the data folder
+        p = str(DATA / p)
     if not os.path.exists(p):
         return applied
     ci, ri = 0, 1
@@ -575,8 +582,8 @@ def _unspecified_role(role):
     """Role tokens for a tracker cell that mentions "unspecified".
 
     "Software Engineering Intern (req unspecified)" still names the role; only the req id
-    is missing, so it matches SWE-intern postings and nothing else (Google's six rows used
-    to block all 73 Google internships, incl. the 2027 FDE intern). "Intern – role
+    is missing, so it matches SWE-intern postings and nothing else (a few such rows used
+    to block every internship at that company). "Intern – role
     unspecified in confirmation" names nothing, so it returns None and blocks the company.
     """
     title = re.sub(r"\([^)]*unspecified[^)]*\)", " ", role, flags=re.I)
@@ -617,16 +624,16 @@ def main():
                     help="Query mode: don't dedup against seen.json and don't record results. "
                          "Use for ad-hoc 'scan the past day' queries.")
     args = ap.parse_args()
-    prefs = load_yaml(ROOT / args.config)
+    datadir.require(DATA, MODE)
+    prefs = load_yaml(DATA / args.config)
 
     STATE.mkdir(exist_ok=True)
     seen_path = STATE / "seen.json"
     seen = set(json.loads(seen_path.read_text())) if seen_path.exists() else set()
 
     # Tracker is the source of truth for already-applied / already-drafted positions
-    # (covers manual applications and the inbox sweep). Filter them out at scan time.
-    # tracker_path = authoritative submitted applications (wiki/career); packages_tracker_path
-    # = tailored packages (wiki/my-work/career). Read both.
+    # (covers applications made outside the pipeline). Filter them out at scan time.
+    # tracker_path = submitted applications; packages_tracker_path = tailored packages.
     applied = []
     for key in ("tracker_path", "packages_tracker_path"):
         if prefs.get(key):

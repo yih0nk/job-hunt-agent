@@ -1,0 +1,19 @@
+{
+  "name": "job-hunt-agent",
+  "displayName": "Job Hunt Agent",
+  "version": "0.1.0",
+  "description": "Recruiting pipeline: finds new roles, scores fit, and drafts a tailored resume and application answers for you to review. Never submits.",
+  "author": {
+    "name": "yih0nk",
+    "url": "https://github.com/yih0nk"
+  },
+  "homepage": "https://github.com/yih0nk/job-hunt-agent",
+  "repository": "https://github.com/yih0nk/job-hunt-agent",
+  "license": "MIT",
+  "keywords": [
+    "job-search",
+    "recruiting",
+    "resume",
+    "internships"
+  ]
+}

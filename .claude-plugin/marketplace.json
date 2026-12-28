@@ -1,0 +1,16 @@
+{
+  "name": "job-hunt-agent",
+  "owner": {
+    "name": "yih0nk",
+    "url": "https://github.com/yih0nk"
+  },
+  "description": "The job-hunt-agent recruiting pipeline as a plugin.",
+  "plugins": [
+    {
+      "name": "job-hunt-agent",
+      "source": "./",
+      "description": "Recruiting pipeline: finds new roles, scores fit, and drafts a tailored resume and application answers for you to review. Never submits.",
+      "category": "productivity"
+    }
+  ]
+}

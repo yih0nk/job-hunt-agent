@@ -17,12 +17,11 @@ import argparse, concurrent.futures as cf, datetime as dt, importlib.util, json,
 import http.client, http.cookiejar, time, urllib.error, urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state"
-
-_spec = importlib.util.spec_from_file_location("poll_repo", ROOT / "bin" / "poll-repo.py")
+BIN = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("poll_repo", BIN / "poll-repo.py")
 pr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pr)
+DATA, STATE = pr.DATA, pr.STATE   # data folder, resolved once in bin/datadir.py
 
 UA = {"User-Agent": "job-hunt-agent"}
 INTERN = re.compile(r"\b(intern|interns|internship|co-?op|apprentice\w*)\b", re.I)
@@ -388,8 +387,9 @@ def main():
     args = ap.parse_args()
     global CTX
     CTX = pr.ssl_ctx()
-    prefs = pr.load_yaml(ROOT / args.config)
-    watch = load_watchlist(ROOT / args.watchlist, args.group)
+    pr.datadir.require(DATA, pr.MODE)
+    prefs = pr.load_yaml(DATA / args.config)
+    watch = load_watchlist(DATA / args.watchlist, args.group)
 
     STATE.mkdir(exist_ok=True)
     seen_path = STATE / "seen.json"

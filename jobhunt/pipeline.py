@@ -109,7 +109,11 @@ def score_one(store: Store, job_id_: str) -> dict:
     llm.current_job.set(job_id_)
     prefs, profile, settings = store.preferences(), store.profile(), store.settings()
     job = _ensure_description(store, store.job(job_id_))
-    fit = llm.score(settings, profile, prefs, job)
+    return save_score(store, job, llm.score(settings, profile, prefs, job), prefs)
+
+
+def save_score(store: Store, job: dict, fit, prefs) -> dict:
+    """Store a fit score on a role and bucket it by the thresholds."""
     no_jd = len((job.get("description") or "").strip()) < jd.MIN_JD_CHARS
     total = llm.weighted_total(fit, prefs)
     if fit.ineligible:

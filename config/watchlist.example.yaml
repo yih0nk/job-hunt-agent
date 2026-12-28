@@ -1,0 +1,11 @@
+# Template for config/watchlist.yaml in your data folder. Used only by bin/poll-companies.py,
+# which reads each company's own job board. Group names are yours; run one with --group.
+# ats: greenhouse | ashby | lever | workday (board = "tenant|wdN|site") | custom.
+# custom boards with a built-in poller: see CUSTOM in bin/poll-companies.py.
+# Entries with any other ats are listed in the output as unresolved and skipped.
+
+startups: []
+#  - name: "Example Co"
+#    ats: "greenhouse"
+#    board: "exampleco"        # the token in boards.greenhouse.io/<token>
+#    priority: "normal"        # normal | low (low sorts last)

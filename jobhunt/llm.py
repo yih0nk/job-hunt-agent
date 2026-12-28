@@ -90,14 +90,17 @@ def _note(kind: str, model: str, u: dict, cost: float) -> None:
         log.warning("could not record usage for a %s call", kind, exc_info=True)
 
 
-def _record(kind: str, model: str, usage) -> None:
+def _record(kind: str, model: str, usage) -> float:
+    """Record one response's usage; returns its estimated cost in USD."""
     if usage is None:
-        return
+        return 0.0
     u = {"input_tokens": usage.input_tokens or 0, "output_tokens": usage.output_tokens or 0,
          "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
          "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0}
     searches = getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0
-    _note(kind, model, u, estimate_cost(model, u) + searches * WEB_SEARCH_USD)
+    cost = estimate_cost(model, u) + searches * WEB_SEARCH_USD
+    _note(kind, model, u, cost)
+    return cost
 
 
 class LLMError(RuntimeError):

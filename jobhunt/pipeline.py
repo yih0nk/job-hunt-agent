@@ -493,7 +493,7 @@ def _numbers(summary: dict) -> dict:
             v if isinstance(v, (int, float)) else bool(v) for k, v in summary.items()}
 
 
-def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
+def run(store: Store, do_scan: bool = True, do_score: bool = True, do_draft: bool = True) -> None:
     if not _run_lock.acquire(blocking=False):
         return
     try:
@@ -507,7 +507,9 @@ def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
             capped = _cap_message(store) if summary["score"]["capped"] else ""
             prefs = store.preferences()
             unready = llm.missing(store.settings(), "tailor", "answers")
-            if prefs.auto_draft and unready:       # e.g. scoring is local but drafting needs a key that isn't set
+            if not do_draft:
+                pass
+            elif prefs.auto_draft and unready:     # e.g. scoring is local but drafting needs a key that isn't set
                 progress.errors.append(f"Auto-draft skipped: {unready}")
                 summary["drafted"] = 0
             elif prefs.auto_draft:

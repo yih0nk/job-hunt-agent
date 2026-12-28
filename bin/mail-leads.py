@@ -90,7 +90,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["seen", "add"])
     ap.add_argument("--config", default="config/preferences.yaml")
-    ap.add_argument("--list", default="SWEList", help="Which Listings sublabel the email is from.")
+    ap.add_argument("--list", default="SWEList", help="Which sublabel of --label the email is from.")
+    ap.add_argument("--label", default="Listings", help="Mail label the job-listing emails are filed under.")
     ap.add_argument("--date", help="Email date, YYYY-MM-DD (stands in for the posting age).")
     ap.add_argument("--msg", help="Gmail message id; recorded so each email is ingested once.")
     ap.add_argument("--max-age-days", type=float, default=None)
@@ -114,7 +115,7 @@ def main():
     prefs = pr.load_yaml(DATA / args.config)
     age_days = float((dt.date.today() - dt.date.fromisoformat(args.date)).days)
     leads = parse_leads(sys.stdin.read())
-    source = f"gmail:Listings/{args.list}"
+    source = f"gmail:{args.label}/{args.list}"
     counts = {k: 0 for k in ("in_feed", "filtered", "tracked", "seen", "aged_out", "new")}
     new_rows = []
 

@@ -428,6 +428,10 @@ class Store:
             self.conn.execute("DELETE FROM run_events WHERE run_id = 0 AND ts < ?", (time.time() - 30 * 86400,))
             self.conn.commit()
 
+    def positions(self) -> list[dict]:
+        """id, company, title and status of every role, for duplicate checks."""
+        return [dict(r) for r in self._q("SELECT id, company, title, status FROM jobs")]
+
 
 def local_midnight(now: Optional[float] = None) -> float:
     return time.mktime(time.localtime(time.time() if now is None else now)[:3] + (0, 0, 0, 0, 0, -1))

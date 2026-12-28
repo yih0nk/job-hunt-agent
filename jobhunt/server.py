@@ -318,6 +318,7 @@ class SettingsView(BaseModel):
     local_model: str
     spend_cap_usd: float
     spend_cap_per: str
+    run_mode: str          # the saved choice; /api/state has the mode in effect
 
 
 def _settings_view(s: Settings) -> SettingsView:
@@ -326,7 +327,7 @@ def _settings_view(s: Settings) -> SettingsView:
                         model=s.model, score_model=s.score_model, effort=s.effort,
                         auto_run_hours=s.auto_run_hours, logos=s.logos, score_provider=s.score_provider,
                         draft_provider=s.draft_provider, local_url=s.local_url, local_model=s.local_model,
-                        spend_cap_usd=s.spend_cap_usd, spend_cap_per=s.spend_cap_per)
+                        spend_cap_usd=s.spend_cap_usd, spend_cap_per=s.spend_cap_per, run_mode=s.run_mode)
 
 
 @app.get("/api/settings")
@@ -347,6 +348,7 @@ class SettingsIn(BaseModel):
     local_model: Optional[str] = None
     spend_cap_usd: Optional[float] = None
     spend_cap_per: Optional[str] = None
+    run_mode: Optional[str] = None
 
 
 @app.put("/api/settings")
@@ -377,6 +379,8 @@ def put_settings(body: SettingsIn) -> SettingsView:
         s.spend_cap_set = True       # from here on a 0 is the user's own choice: no cap
     if body.spend_cap_per in ("run", "day"):
         s.spend_cap_per = body.spend_cap_per
+    if body.run_mode in ("agents", "quick"):
+        s.run_mode = body.run_mode
     store.put_settings(s)
     return _settings_view(s)
 

@@ -8,8 +8,8 @@ It comes in two forms that share the same scanner and rules:
 
 - **Desktop app** (`jobhunt/` + `web/` + `desktop/`): a local app with a UI, for anyone. Bring
   your own Anthropic API key, import your resume, and pick where to look.
-- **Claude Code mode** (`agents/` + `skills/`): the original multi-agent pipeline, driven by
-  `/recruit` inside Claude Code, for people who want to wire it into their own notes and scripts.
+- **Plugin** (`agents/` + `skills/` + `bin/`): the original multi-agent pipeline, installed
+  into Claude Code or OpenAI Codex and run from any folder of yours. It also runs from a clone.
 
 ## Desktop app
 
@@ -92,34 +92,82 @@ desktop/    Electron shell + PyInstaller spec for the bundled backend
 tests/      offline tests; the Claude path runs against a mocked HTTP transport
 ```
 
-## Claude Code mode
+## Plugin (Claude Code and Codex)
 
-The original pipeline: four agents orchestrated by the `/recruit` skill.
+Four roles run in order, coordinated by the `recruit` skill.
 
-| Agent | Job |
-|-------|-----|
+| Role | Job |
+|------|-----|
 | **Scout** | Poll listing sources, diff against seen and already-applied roles, apply hard filters, queue the new ones |
 | **Matcher** | Score each role 0-100 on the rubric in `config/scoring.yaml`, pick a resume category, flag ineligible roles |
 | **Applier** | Resolve the real ATS link, tailor the resume via your tailoring spec, draft answers, stop for review |
 | **Tracker** | Maintain your board, detect recruiter replies via email, surface cross-application patterns |
 
-A companion `/outreach` skill drafts a post-application cold email to a real contact (as an unsent Gmail draft only).
+A companion `outreach` skill drafts a post-application cold email to a real contact, as an
+unsent draft only. The scripts need Python 3.9+ and `pip install pyyaml certifi`.
 
-```bash
-pip install -r requirements.txt
-cp config/profile.example.yaml         config/profile.yaml
-cp config/preferences.example.yaml     config/preferences.yaml
-cp config/learned-answers.example.yaml config/learned-answers.yaml
-# fill those in (all gitignored), then:
-python3 bin/poll-repo.py --config config/preferences.yaml   # smoke-test the Scout
+### Claude Code
+
+```
+/plugin marketplace add yih0nk/job-hunt-agent
+/plugin install job-hunt-agent@job-hunt-agent
+/reload-plugins
 ```
 
-Then run `/recruit` in Claude Code. Point `profile.resume.tailoring_spec` at your own copy of
-`RESUME-TAILORING.template.md`, and set `tracker_path` / `packages_tracker_path` so dedup
-covers everything you've already submitted or drafted.
+On Claude Code 2.1.275 or later the first two lines can be one:
+`/plugin install job-hunt-agent --marketplace yih0nk/job-hunt-agent`. From a shell, the same
+commands are `claude plugin marketplace add ...` and `claude plugin install ...`.
+
+First run, in the folder where you want your job-hunt files:
+
+```
+/job-hunt-agent:setup
+/job-hunt-agent:recruit scan
+```
+
+`setup` creates the data folder and fills in your profile and filters with you. After that:
+`/job-hunt-agent:recruit` (full run, stops at the review gate), `/job-hunt-agent:recruit scan
+past week`, `/job-hunt-agent:recruit apply <company>`, `/job-hunt-agent:outreach <company>`.
+
+### Codex
+
+```bash
+codex plugin marketplace add yih0nk/job-hunt-agent
+codex plugin add job-hunt-agent@job-hunt-agent
+```
+
+Start a new Codex session in the folder where you want your job-hunt files. Type `$` and pick
+`setup`, or say "set up job-hunt-agent". Then pick `recruit` the same way, or say "run recruit".
+Codex has no packaged subagents for this plugin, so `recruit` starts one subagent per role
+from the shared role files, or runs the four roles in sequence.
+
+### From a clone
+
+```bash
+git clone https://github.com/yih0nk/job-hunt-agent && cd job-hunt-agent
+pip install pyyaml certifi
+cp config/preferences.example.yaml config/preferences.yaml   # selects the clone layout
+python3 bin/datadir.py --init                                # copies the other templates
+python3 bin/poll-repo.py --max-age-days 7 --ignore-seen      # smoke-test the Scout, records nothing
+```
+
+Fill in `config/*.yaml` (all gitignored), then ask Claude Code or Codex to follow
+`skills/recruit/SKILL.md`. Set `tracker_path` / `packages_tracker_path` so dedup covers
+everything you've already submitted or drafted.
+
+### Where plugin data lives
+
+One data folder holds `config/`, `state/` and `applications/`: `$JOBHUNT_DATA_DIR` if set,
+else the clone itself when `config/preferences.yaml` sits beside `bin/`, else `job-hunt/` in
+the folder you run from. Nothing of yours is written into the installed plugin. Details, and
+what the plugin can and cannot do: [docs/plugin.md](docs/plugin.md).
+
+### Scripts
 
 Time-window scans: `python3 bin/poll-repo.py --max-age-days 7 --ignore-seen` shows everything
 posted in the past week without recording it.
+
+Company boards: `python3 bin/poll-companies.py` reads the boards listed in `config/watchlist.yaml`.
 
 Newsletter leads: `bin/mail-leads.py add --list <name> --date YYYY-MM-DD --msg <id> < leads.txt` takes
 `Company :: Role :: link :: Location` lines an agent transcribed from job-listing emails, drops any
@@ -128,8 +176,8 @@ position the polled feeds already cover, runs the rest through the same filters,
 ## What it will not do
 
 Submit applications · create accounts · type or set passwords · solve CAPTCHAs ·
-fabricate experience · mark anything "Applied" without you. A human review gate produces better
-applications and keeps you out of ATS bot filters.
+fabricate experience · send email (drafts only) · mark anything "Applied" without you. A human
+review gate produces better applications and keeps you out of ATS bot filters.
 
 ## License
 

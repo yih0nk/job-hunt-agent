@@ -41,8 +41,9 @@ export type SettingsView = {
   model: string; score_model: string; effort: string; auto_run_hours: number; logos: boolean
   score_provider: 'claude' | 'local'; draft_provider: 'claude' | 'local'; local_url: string; local_model: string
   spend_cap_usd: number; spend_cap_per: 'run' | 'day'
+  run_mode: RunMode   // the saved choice; AppState.run_mode is the mode a run would use now
 }
-export type SettingsPatch = Partial<Pick<SettingsView, 'model' | 'score_model' | 'effort' | 'auto_run_hours' | 'logos' | 'score_provider' | 'draft_provider' | 'local_url' | 'local_model' | 'spend_cap_usd' | 'spend_cap_per'>> & { api_key?: string }
+export type SettingsPatch = Partial<Pick<SettingsView, 'model' | 'score_model' | 'effort' | 'auto_run_hours' | 'logos' | 'score_provider' | 'draft_provider' | 'local_url' | 'local_model' | 'spend_cap_usd' | 'spend_cap_per' | 'run_mode'>> & { api_key?: string }
 // estimated: some call used a model with no listed price, so its cost was counted at the highest listed price.
 export type JobCost = { total: number; by_kind: Record<string, number>; estimated: boolean }
 export type Usage = {
@@ -88,8 +89,41 @@ export type Recap = {
 }
 // capped: the spend-cap sentence, present only when the cap stopped the run.
 export type RunSummary = {
-  scan?: Record<string, unknown>; drafted?: number; capped?: string; cost?: number
+  scan?: Record<string, unknown>; drafted?: number; capped?: string; cost?: number; error?: string
   score?: { scored: number; review: number; ineligible: number; failed: number; capped: number }
+}
+// agents: a lead and four role agents do the run; quick: the fixed pipeline.
+export type RunMode = 'agents' | 'quick'
+export type AgentName = 'lead' | 'scout' | 'matcher' | 'applier' | 'tracker'
+// started/running/done/failed count agent instances, e.g. one Matcher per role.
+export type AgentView = {
+  agent: AgentName; status: 'idle' | 'running' | 'done' | 'failed' | 'interrupted'
+  started: number; running: number; done: number; failed: number; cost: number
+}
+export type ReportRole = { job_id: string; company: string; role: string }
+export type SuggestedSource = {
+  kind: SourceKind; name: string; board: string; repo: string; url: string
+  open_roles: number | null; company: string; why: string
+}
+export type RunReport = {
+  date: string; mode: string; scanned: number; passed_filters: number; new: number; scored: number
+  auto_drafted: (ReportRole & { score: number | null })[]; review_manually: (ReportRole & { score: number | null })[]
+  ineligible: (ReportRole & { gate: string })[]; below_review_line: number
+  not_drafted: (ReportRole & { reason: string })[]; handoffs: (ReportRole & { items: string[] })[]
+  suggested_sources: SuggestedSource[]; source_errors: number; failed_to_score: number; errors: string[]
+  capped: string; patterns: string[]; action_needed: string[]; summary: string
+}
+// status "none" (with id null) means no run has happened yet; report is null until an agents run finishes.
+export type RunView = {
+  id: number | null; mode: RunMode | ''; kind: 'full' | 'scan' | 'apply' | ''
+  status: 'running' | 'done' | 'capped' | 'failed' | 'interrupted' | 'none'
+  started: number | null; finished: number | null; cost: number; agents: AgentView[]
+  report: RunReport | null; summary: RunSummary | null; error: string; capped: string
+}
+// summary is one short line written for the user; cost is that agent instance's spend so far.
+export type RunEvent = {
+  id: number; run_id: number; seq: number; ts: number; agent: AgentName; job_id: string | null
+  type: 'agent_start' | 'tool_call' | 'tool_result' | 'note' | 'agent_finish' | 'error'; summary: string; cost: number
 }
 export type Progress = {
   running: boolean; stage: string; done: number; total: number; message: string
@@ -99,8 +133,10 @@ export type DocError = { doc: string; detail: string }
 export type AppState = {
   has_key: boolean; has_profile: boolean; has_sources: boolean
   can_score: boolean; can_draft: boolean   // true with an Anthropic key, or with a local model picked for that step
+  can_agents: boolean                      // a key is set and both steps use Claude
+  run_mode: RunMode                        // the mode a run started now would use
   counts: Partial<Record<Status, number>>
-  last_run: { started: number; finished: number | null; summary: RunSummary | null } | null
+  last_run: { id: number; mode: RunMode; started: number; finished: number | null; summary: RunSummary | null } | null
   progress: Progress; data_dir: string
   doc_errors: DocError[]   // saved documents this version of the app can't read; normally empty
 }
@@ -181,6 +217,9 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   return (await send(path, init)).json() as Promise<T>
 }
 
+// Events per request; a full page means there may be more to fetch.
+export const EVENT_PAGE = 500
+
 export const api = {
   state: () => req<AppState>('GET', '/api/state'),
   profile: () => req<Profile>('GET', '/api/profile'),
@@ -211,7 +250,14 @@ export const api = {
   recap: () => req<Recap>('GET', '/api/recap'),
   roast: () => req<{ roast: string }>('POST', '/api/recap/roast'),
   testKey: () => req<{ ok: boolean }>('POST', '/api/settings/test'),
-  run: (scan = true, score = true) => req<{ started: boolean; progress: Progress }>('POST', '/api/run', { scan, score }),
+  run: (scan = true, score = true) =>
+    req<{ started: boolean; mode: RunMode; run_id: number | null; progress: Progress }>('POST', '/api/run', { scan, score }),
+  latestRun: () => req<RunView>('GET', '/api/runs/latest'),
+  runView: (id: number) => req<RunView>('GET', `/api/runs/${id}`),
+  runEvents: (id: number, after = 0) =>
+    req<{ run_id: number; events: RunEvent[]; last: number; running: boolean }>('GET', `/api/runs/${id}/events?after=${after}&limit=${EVENT_PAGE}`),
+  jobEvents: (id: string, after = 0) =>
+    req<{ job_id: string; events: RunEvent[]; last: number }>('GET', `/api/jobs/${id}/events?after=${after}&limit=${EVENT_PAGE}`),
   progress: () => req<Progress>('GET', '/api/progress'),
   jobs: (statuses: Status[] = []) => req<Job[]>('GET', `/api/jobs?status=${statuses.join(',')}`),
   job: (id: string) => req<Job>('GET', `/api/jobs/${id}`),

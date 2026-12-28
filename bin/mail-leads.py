@@ -30,12 +30,11 @@ Usage:
 import argparse, datetime as dt, importlib.util, json, re, sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state"
-
-_spec = importlib.util.spec_from_file_location("poll_repo", ROOT / "bin" / "poll-repo.py")
+BIN = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("poll_repo", BIN / "poll-repo.py")
 pr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pr)
+DATA, STATE = pr.DATA, pr.STATE   # data folder, resolved once in bin/datadir.py
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 URLDEFENSE = re.compile(r"https://urldefense\.com/v3/__(.+?)__;.*$")
@@ -98,6 +97,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
+    pr.datadir.require(DATA, pr.MODE)
     STATE.mkdir(exist_ok=True)
     mail_seen_path = STATE / "mail-seen.json"
     mail_seen = json.loads(mail_seen_path.read_text()) if mail_seen_path.exists() else {}
@@ -111,7 +111,7 @@ def main():
         print(json.dumps({"already_ingested": args.msg, **mail_seen[args.msg]}))
         return
 
-    prefs = pr.load_yaml(ROOT / args.config)
+    prefs = pr.load_yaml(DATA / args.config)
     age_days = float((dt.date.today() - dt.date.fromisoformat(args.date)).days)
     leads = parse_leads(sys.stdin.read())
     source = f"gmail:Listings/{args.list}"

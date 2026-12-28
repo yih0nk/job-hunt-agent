@@ -9,12 +9,16 @@ persist in state/seen.json; brand-new roles are appended to state/queue.jsonl.
 Usage:
     python3 bin/poll-repo.py --config config/preferences.yaml
 Stdlib HTTP only; needs PyYAML for config parsing.
+config/ and state/ live in the data folder (see bin/datadir.py).
 """
 import argparse, datetime as dt, hashlib, json, os, re, ssl, sys, urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import datadir
+
+DATA, MODE = datadir.resolve()
+STATE = DATA / "state"
 
 def ssl_ctx():
     """Portable CA context: prefer certifi (fixes python.org builds with no CA bundle)."""
@@ -540,6 +544,8 @@ def load_applied(tracker_path):
     """
     applied = []
     p = os.path.expanduser(tracker_path)
+    if not os.path.isabs(p):          # relative paths live in the data folder
+        p = str(DATA / p)
     if not os.path.exists(p):
         return applied
     ci, ri = 0, 1
@@ -617,7 +623,8 @@ def main():
                     help="Query mode: don't dedup against seen.json and don't record results. "
                          "Use for ad-hoc 'scan the past day' queries.")
     args = ap.parse_args()
-    prefs = load_yaml(ROOT / args.config)
+    datadir.require(DATA, MODE)
+    prefs = load_yaml(DATA / args.config)
 
     STATE.mkdir(exist_ok=True)
     seen_path = STATE / "seen.json"

@@ -56,31 +56,41 @@ def scan(store: Store) -> dict:
     for src in sources:
         progress.message = f"Scanning {src.name or src.repo or src.board}"
         try:
-            rows = fetch_source(src)
+            scan_source(store, src, prefs, tracked, counts)
         except Exception as e:
-            log.warning("source failed kind=%s name=%s: %s", src.kind, src.name or src.board or src.repo, logs.brief(e))
-            counts["source_errors"].append(f"{src.name or src.kind}: {e}")
-            progress.errors.append(f"Source failed: {src.name or src.kind}: {e}")
-            progress.done += 1
-            continue
-        for row in rows:
-            counts["scanned"] += 1
-            ok, why = passes(row, prefs)
-            if not ok:
-                counts["dropped"][why] = counts["dropped"].get(why, 0) + 1
-                continue
-            jid = job_id(row["company"], row["title"], row.get("location", ""))
-            if store.has_job(jid):
-                continue
-            if any(same_position((row["company"], row["title"]), t) for t in tracked):
-                counts["already_tracked"] += 1
-                continue
-            store.insert_job({**row, "id": jid})
-            if row.get("description"):
-                store.update_job(jid, description=row["description"], resolved_url=row.get("url", ""))
-            counts["new"] += 1
+            note_source_error(src, e, counts)
         progress.done += 1
     return counts
+
+
+def scan_source(store: Store, src, prefs, tracked: list, counts: dict) -> list[dict]:
+    """Fetch one source, filter and dedup its rows, and store the new roles. Adds to counts; raises if the fetch fails."""
+    new = []
+    for row in fetch_source(src):
+        counts["scanned"] += 1
+        ok, why = passes(row, prefs)
+        if not ok:
+            counts["dropped"][why] = counts["dropped"].get(why, 0) + 1
+            continue
+        jid = job_id(row["company"], row["title"], row.get("location", ""))
+        if store.has_job(jid):
+            continue
+        if any(same_position((row["company"], row["title"]), t) for t in tracked):
+            counts["already_tracked"] += 1
+            continue
+        store.insert_job({**row, "id": jid})
+        if row.get("description"):
+            store.update_job(jid, description=row["description"], resolved_url=row.get("url", ""))
+        counts["new"] += 1
+        new.append({"id": jid, "company": row["company"], "title": row["title"], "location": row.get("location", "")})
+    return new
+
+
+def note_source_error(src, e: Exception, counts: dict) -> None:
+    """Record a source that could not be read; the scan carries on with the others."""
+    log.warning("source failed kind=%s name=%s: %s", src.kind, src.name or src.board or src.repo, logs.brief(e))
+    counts["source_errors"].append(f"{src.name or src.kind}: {e}")
+    progress.errors.append(f"Source failed: {src.name or src.kind}: {e}")
 
 
 # --- Matcher ------------------------------------------------------------------------
@@ -99,7 +109,11 @@ def score_one(store: Store, job_id_: str) -> dict:
     llm.current_job.set(job_id_)
     prefs, profile, settings = store.preferences(), store.profile(), store.settings()
     job = _ensure_description(store, store.job(job_id_))
-    fit = llm.score(settings, profile, prefs, job)
+    return save_score(store, job, llm.score(settings, profile, prefs, job), prefs)
+
+
+def save_score(store: Store, job: dict, fit, prefs) -> dict:
+    """Store a fit score on a role and bucket it by the thresholds."""
     no_jd = len((job.get("description") or "").strip()) < jd.MIN_JD_CHARS
     total = llm.weighted_total(fit, prefs)
     if fit.ineligible:
@@ -168,7 +182,7 @@ def score_new(store: Store, limit: int = 60, workers: int = 4) -> dict:
             llm.preflight(store.settings(), "score")   # at the cap: skip before fetching anything
             out = score_one(store, j["id"])
             counts["scored"] += 1
-            if out["status"] in counts:
+            if out["status"] in ("review", "ineligible"):
                 counts[out["status"]] += 1
         except llm.SpendCapError:
             counts["capped"] += 1          # stays 'new'; scored on a later run
@@ -211,12 +225,23 @@ def draft(store: Store, job_id_: str) -> dict:
     posting = jd.fetch_posting(url, job.get("company", "")) if url else {"questions": []}
 
     tailored = llm.tailor(settings, profile, prefs, job)
-    out_dir = packages_dir() / f"{_slug(job['company'])}-{_slug(job['title'])}-{job['id'][:6]}"
-    name = _slug(profile.name or "resume").replace("-", "_") or "resume"
-    pdf, pages = fit_page(profile, tailored, out_dir / f"{name}_resume.pdf")
+    pdf, pages = fit_page(profile, tailored, package_pdf(profile, job))
     pdf, pages = one_line_bullets(settings, profile, prefs, tailored, pdf, pages)
 
     ans = llm.answers(settings, profile, prefs, job, posting.get("questions"))
+    return save_package(store, job["id"], url, pdf, pages, tailored, ans, "ats" if posting.get("questions") else "generic")
+
+
+def package_pdf(profile, job: dict) -> Path:
+    """Where a role's tailored resume PDF is written."""
+    out_dir = packages_dir() / f"{_slug(job['company'])}-{_slug(job['title'])}-{job['id'][:6]}"
+    name = _slug(profile.name or "resume").replace("-", "_") or "resume"
+    return out_dir / f"{name}_resume.pdf"
+
+
+def save_package(store: Store, job_id_: str, url: str, pdf: Path, pages: int, tailored: TailoredResume, ans,
+                 questions_source: str) -> dict:
+    """Store a review-ready package on a role and mark it drafted."""
     package = {
         "created": time.time(),
         "resolved_url": url,
@@ -224,10 +249,10 @@ def draft(store: Store, job_id_: str) -> dict:
         "pages": pages,
         "tailored": tailored.model_dump(),
         "answers": ans.model_dump(),
-        "questions_source": "ats" if posting.get("questions") else "generic",
+        "questions_source": questions_source,
     }
-    store.update_job(job["id"], package=package, status="drafted", resolved_url=url)
-    return store.job(job["id"])
+    store.update_job(job_id_, package=package, status="drafted", resolved_url=url)
+    return store.job(job_id_)
 
 
 def outreach(store: Store, job_id_: str) -> dict:
@@ -425,15 +450,15 @@ def rerender(store: Store, job_id_: str, tailored: dict) -> dict:
 
 # --- Background drafting (review mode hands roles off and moves on) ------------------
 
-_drafts: "queue.Queue[tuple[str, str]]" = queue.Queue()
+_drafts: "queue.Queue[tuple]" = queue.Queue()   # (job id, status to restore on failure, drafting function or None)
 _draft_worker: threading.Thread | None = None
 
 
 def _draft_loop(store: Store) -> None:
     while True:
-        jid, prev = _drafts.get()
+        jid, prev, work = _drafts.get()
         try:
-            draft(store, jid)
+            (work or draft)(store, jid)
         except Exception as e:
             log.warning("background draft of job %s failed: %s", jid, logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
             store.update_job(jid, status=prev, last_error=str(e)[:500])
@@ -441,8 +466,8 @@ def _draft_loop(store: Store) -> None:
             _drafts.task_done()
 
 
-def queue_draft(store: Store, jid: str) -> dict:
-    """Mark a role as drafting and draft it on a single background worker."""
+def queue_draft(store: Store, jid: str, work=None) -> dict:
+    """Mark a role as drafting and draft it on a single background worker (with `work`, else the quick pipeline)."""
     global _draft_worker
     job = store.job(jid)
     prev = job["status"] if job["status"] != "drafting" else "review"
@@ -450,7 +475,7 @@ def queue_draft(store: Store, jid: str) -> dict:
     if _draft_worker is None or not _draft_worker.is_alive():
         _draft_worker = threading.Thread(target=_draft_loop, args=(store,), daemon=True)
         _draft_worker.start()
-    _drafts.put((jid, prev))
+    _drafts.put((jid, prev, work))
     return store.job(jid)
 
 
@@ -468,7 +493,7 @@ def _numbers(summary: dict) -> dict:
             v if isinstance(v, (int, float)) else bool(v) for k, v in summary.items()}
 
 
-def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
+def run(store: Store, do_scan: bool = True, do_score: bool = True, do_draft: bool = True) -> None:
     if not _run_lock.acquire(blocking=False):
         return
     try:
@@ -482,7 +507,9 @@ def run(store: Store, do_scan: bool = True, do_score: bool = True) -> None:
             capped = _cap_message(store) if summary["score"]["capped"] else ""
             prefs = store.preferences()
             unready = llm.missing(store.settings(), "tailor", "answers")
-            if prefs.auto_draft and unready:       # e.g. scoring is local but drafting needs a key that isn't set
+            if not do_draft:
+                pass
+            elif prefs.auto_draft and unready:     # e.g. scoring is local but drafting needs a key that isn't set
                 progress.errors.append(f"Auto-draft skipped: {unready}")
                 summary["drafted"] = 0
             elif prefs.auto_draft:

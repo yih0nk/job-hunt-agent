@@ -12,7 +12,7 @@ import json
 import logging
 import re
 import urllib.error
-from typing import Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 import anthropic
 from pydantic import BaseModel, ValidationError
@@ -90,14 +90,17 @@ def _note(kind: str, model: str, u: dict, cost: float) -> None:
         log.warning("could not record usage for a %s call", kind, exc_info=True)
 
 
-def _record(kind: str, model: str, usage) -> None:
+def _record(kind: str, model: str, usage) -> float:
+    """Record one response's usage; returns its estimated cost in USD."""
     if usage is None:
-        return
+        return 0.0
     u = {"input_tokens": usage.input_tokens or 0, "output_tokens": usage.output_tokens or 0,
          "cache_write": getattr(usage, "cache_creation_input_tokens", 0) or 0,
          "cache_read": getattr(usage, "cache_read_input_tokens", 0) or 0}
     searches = getattr(getattr(usage, "server_tool_use", None), "web_search_requests", 0) or 0
-    _note(kind, model, u, estimate_cost(model, u) + searches * WEB_SEARCH_USD)
+    cost = estimate_cost(model, u) + searches * WEB_SEARCH_USD
+    _note(kind, model, u, cost)
+    return cost
 
 
 class LLMError(RuntimeError):
@@ -153,16 +156,9 @@ def _client(settings: Settings) -> anthropic.Anthropic:
     return anthropic.Anthropic(api_key=settings.api_key, max_retries=3)
 
 
-def _call(settings: Settings, system: list[dict], content: list[dict] | str,
-          out: type[T], kind: str, model: Optional[str] = None, max_tokens: int = 16000,
-          tools: Optional[list[dict]] = None) -> T:
-    model = model or settings.model
-    if uses_local(settings, kind) and not tools and isinstance(content, str):
-        return _call_local(settings, system, content, out, kind)
-    messages: list[dict] = [{"role": "user", "content": content}]
-    kwargs: dict = dict(model=model, max_tokens=max_tokens, system=system, output_format=out)
-    if tools:
-        kwargs["tools"] = tools
+def model_params(settings: Settings, model: str) -> dict:
+    """Thinking, effort and refusal-fallback parameters for one model family."""
+    kwargs: dict = {}
     # Haiku 4.5 takes neither adaptive thinking nor effort; every newer model takes both.
     if not model.startswith("claude-haiku"):
         kwargs["thinking"] = {"type": "adaptive"}
@@ -170,21 +166,46 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
     if model.startswith(_FALLBACK_MODELS):
         kwargs["betas"] = ["server-side-fallback-2026-07-01"]
         kwargs["fallbacks"] = "default"
+    return kwargs
+
+
+def web_search_tool(model: str, max_uses: int) -> dict:
+    """Anthropic's hosted web search with a hard cap on searches; Haiku takes the older tool version."""
+    version = "web_search_20250305" if model.startswith("claude-haiku") else "web_search_20260209"
+    return {"type": version, "name": "web_search", "max_uses": max_uses}
+
+
+def send(settings: Settings, kind: str, model: str, request: Callable[[anthropic.Anthropic], Any]) -> tuple[Any, float]:
+    """One paid request: the spend gate, the SDK's errors in plain words, then the usage recorded. Returns (response, cost)."""
+    check_spend(settings)
+    try:
+        resp = request(_client(settings))
+    except anthropic.AuthenticationError as e:
+        raise LLMError("The API key was rejected. Check it in Settings.") from e
+    except anthropic.RateLimitError as e:
+        raise LLMError("Rate limited by the Anthropic API. Try again in a minute.") from e
+    except anthropic.APIStatusError as e:
+        raise LLMError(f"Anthropic API error {e.status_code}: {e.message}") from e
+    except anthropic.APIConnectionError as e:
+        raise LLMError("Could not reach the Anthropic API. Check your connection.") from e
+    except ValidationError as e:  # the SDK validates the structured reply against `out`
+        raise BadOutputError("The model's response didn't match the expected format. Try again.") from e
+    return resp, _record(kind, resp.model or model, resp.usage)
+
+
+def _call(settings: Settings, system: list[dict], content: list[dict] | str,
+          out: type[T], kind: str, model: Optional[str] = None, max_tokens: int = 16000,
+          tools: Optional[list[dict]] = None) -> T:
+    model = model or settings.model
+    if uses_local(settings, kind) and not tools and isinstance(content, str):
+        return _call_local(settings, system, content, out, kind)
+    messages: list[dict] = [{"role": "user", "content": content}]
+    kwargs: dict = dict(model=model, max_tokens=max_tokens, system=system, output_format=out,
+                        **model_params(settings, model))
+    if tools:
+        kwargs["tools"] = tools
     for _ in range(5):  # server tools (web search) can pause a long turn; resume it
-        check_spend(settings)
-        try:
-            resp = _client(settings).beta.messages.parse(messages=messages, **kwargs)
-        except anthropic.AuthenticationError as e:
-            raise LLMError("The API key was rejected. Check it in Settings.") from e
-        except anthropic.RateLimitError as e:
-            raise LLMError("Rate limited by the Anthropic API. Try again in a minute.") from e
-        except anthropic.APIStatusError as e:
-            raise LLMError(f"Anthropic API error {e.status_code}: {e.message}") from e
-        except anthropic.APIConnectionError as e:
-            raise LLMError("Could not reach the Anthropic API. Check your connection.") from e
-        except ValidationError as e:  # the SDK validates the structured reply against `out`
-            raise BadOutputError("The model's response didn't match the expected format. Try again.") from e
-        _record(kind, resp.model or model, resp.usage)
+        resp, _cost = send(settings, kind, model, lambda c: c.beta.messages.parse(messages=messages, **kwargs))
         if resp.stop_reason != "pause_turn":
             break
         messages = messages + [{"role": "assistant", "content": [
@@ -591,8 +612,7 @@ Write the messages in candidate.voice, from the candidate's real experience only
 def outreach(settings: Settings, profile: Profile, prefs: Preferences, job: dict, applied: bool) -> OutreachPlan:
     system = [{"type": "text", "text": OUTREACH_SYSTEM}, _profile_block(profile, prefs)]
     # Big companies need a few searches per person; 15 leaves room for 4 contacts (~$0.15 max).
-    tool = ({"type": "web_search_20250305", "name": "web_search", "max_uses": OUTREACH_SEARCHES} if settings.model.startswith("claude-haiku")
-            else {"type": "web_search_20260209", "name": "web_search", "max_uses": OUTREACH_SEARCHES})
+    tool = web_search_tool(settings.model, OUTREACH_SEARCHES)
     status = "The candidate has already applied." if applied else "The candidate is about to apply."
     return _call(settings, system, f"{_job_text(job)}\n\n{status}", OutreachPlan, "outreach", tools=[tool])
 

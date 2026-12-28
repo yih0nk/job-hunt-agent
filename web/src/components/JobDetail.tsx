@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, explain, type ApiError, type AppState, type FitScore, type Job, type Profile, type Status, type Tailored } from '../api'
+import { api, explain, type ApiError, type AppState, type FitScore, type Job, type Profile, type RunEvent, type Status, type Tailored } from '../api'
 import Outreach from './Outreach'
 import Receipts from './Receipts'
+import Trace from './Trace'
+import { addEvents } from '../agents'
 import { needsModel } from '../setup'
 import { ago, Avatar, copy, Cost, ErrorBox, LoadError, ResumePreview, Spinner, StatusPill, Sticker, useToast } from '../ui'
 
@@ -11,7 +13,9 @@ const PARTS: [keyof FitScore, string][] = [
 const CURRENT_LABEL: Partial<Record<Status, string>> = {
   new: 'Unscored', scored: 'Low fit', ineligible: 'Ineligible', drafting: 'Drafting…', drafted: 'Ready to submit',
 }
-const COST_LABEL: Record<string, string> = { score: 'scoring', tailor: 'resume', answers: 'answers' }
+const COST_LABEL: Record<string, string> = {
+  score: 'scoring', tailor: 'resume', answers: 'answers', 'agent:matcher': 'Matcher', 'agent:applier': 'Applier',
+}
 // What the user can move a role to. "Applied" and later are only ever set here, by hand.
 const MOVES: [Status, string][] = [
   ['review', 'In inbox'], ['applied', 'Applied'], ['interviewing', 'Interviewing'], ['offer', 'Offer'],
@@ -171,6 +175,8 @@ export default function JobDetail({ id, tick = 0, state, onChange, onDrafted }: 
             : <p className="muted">Couldn't fetch this posting's description{link ? <>. <a href={link} target="_blank" rel="noreferrer">Read it on the posting ↗</a></> : '.'}</p>}
         </div>
       </details>
+
+      <RoleActivity key={job.id} id={job.id} live={drafting || state.progress.running} tick={tick} open={drafting} />
 
       <Notes job={job} />
       {!!job.cost?.total && (
@@ -353,6 +359,38 @@ function AnswersPanel({ job, onSaved }: { job: Job; onSaved: (j: Job) => void })
         ))}
       </div>
     </div>
+  )
+}
+
+/** What the agents did for this role, in runs and from the Draft button. Not shown when they did nothing. */
+function RoleActivity({ id, live, tick, open }: { id: string; live: boolean; tick: number; open: boolean }) {
+  const [events, setEvents] = useState<RunEvent[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const last = useRef(0)
+  const pull = useCallback(async () => {
+    try {
+      const r = await api.jobEvents(id, last.current)
+      last.current = Math.max(last.current, r.last)
+      setEvents(held => addEvents(held, r.events, 'id')); setError(null)
+    } catch (e) { setError((e as Error).message) }
+  }, [id])
+  useEffect(() => { void pull() }, [pull, tick, live])   // also once more when work on it stops
+  useEffect(() => {
+    if (!live) return
+    const t = window.setInterval(() => { if (!document.hidden) void pull() }, 1500)
+    return () => window.clearInterval(t)
+  }, [live, pull])
+  if (!events.length) {
+    return error ? <LoadError what="what the agents did for this role" error={error} onRetry={() => { setError(null); void pull() }} /> : null
+  }
+  return (
+    <details className="fold" open={open}>
+      <summary>What the agents did for this role</summary>
+      <div className="fold-body stack" style={{ gap: 10 }}>
+        {error && <div className="note small" role="status">Couldn't get the latest steps, so this may be behind. {error}</div>}
+        <Trace events={events} live={live} dates label="What the agents did for this role" />
+      </div>
+    </details>
   )
 }
 

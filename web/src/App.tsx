@@ -8,11 +8,13 @@ import RecapPage from './pages/Recap'
 import ProfilePage from './pages/Profile'
 import SearchPage from './pages/Search'
 import SettingsPage from './pages/Settings'
+import RunPage from './pages/Run'
 import { ErrorBox, LoadError, money, Spinner } from './ui'
 import { needsModel, OpenSettings } from './setup'
+import { modeName, stageLabel } from './agents'
 import Logo from './Logo'
 
-type Page = 'inbox' | 'ready' | 'review' | 'board' | 'recap' | 'profile' | 'search' | 'settings'
+type Page = 'inbox' | 'ready' | 'review' | 'board' | 'run' | 'recap' | 'profile' | 'search' | 'settings'
 
 export default function App() {
   const [state, setState] = useState<AppState | null>(null)
@@ -97,6 +99,7 @@ export default function App() {
   const tracked = (c.applied ?? 0) + (c.interviewing ?? 0) + (c.offer ?? 0)
   const p = state.progress
   const capped = p.summary.capped ?? state.last_run?.summary?.capped
+  const last = state.last_run
   const nav = (id: Page, label: string, count?: number) => (
     <button className={page === id ? 'on' : ''} onClick={() => setPage(id)}>
       {label}{!!count && <span className="count">{count}</span>}</button>
@@ -112,6 +115,7 @@ export default function App() {
         {nav('inbox', 'Inbox', c.review)}
         {nav('ready', 'Ready to submit', ready)}
         {nav('board', 'Tracker', tracked)}
+        {nav('run', 'Latest run')}
         {nav('recap', 'Season recap')}
         {nav('profile', 'Profile')}
         {nav('search', 'Search & sources')}
@@ -120,19 +124,25 @@ export default function App() {
         <div className="runbar">
           {p.running ? (
             <>
-              <div className="row"><Spinner /> <b>{p.stage === 'scan' ? 'Scanning' : p.stage === 'score' ? 'Scoring' : 'Drafting'}</b>
-                <span className="muted mono">{p.done}/{p.total}</span></div>
+              <div className="row"><Spinner /> <b>{stageLabel(p.stage)}</b>
+                {p.total > 0 && <span className="muted mono">{p.done}/{p.total}</span>}</div>
               <div className="progress"><div style={{ width: `${p.total ? (100 * p.done) / p.total : 5}%` }} /></div>
               <div className="muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.message}</div>
+              <span className="muted">{last && !last.finished ? `Running in ${modeName(last.mode)} mode. ` : ''}
+                <button className="btn link small" onClick={() => setPage('run')}>{last?.mode === 'agents' ? 'Watch it work' : 'See the run'}</button></span>
             </>
           ) : (
             <>
               <button className="btn primary" onClick={startRun} disabled={!state.can_score}>Find &amp; score</button>
-              {!state.can_score && <span className="muted">{needsModel('scoring')}</span>}
+              {!state.can_score ? <span className="muted">{needsModel('scoring')}</span> : (
+                <span className="muted">Runs in {modeName(state.run_mode)} mode.{' '}
+                  <button className="btn link small" onClick={openSettings}>Change</button></span>
+              )}
               {(c.new ?? 0) > 0 && <span className="muted">{c.new} found, not yet scored</span>}
-              {state.last_run?.finished && (
-                <span className="muted">Last run {new Date(state.last_run.finished * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
-                  {typeof state.last_run.summary?.cost === 'number' && ` · ${money(state.last_run.summary.cost)}`}</span>
+              {last?.finished && (
+                <span className="muted">Last run {new Date(last.finished * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                  {` · ${modeName(last.mode)} mode`}{typeof last.summary?.cost === 'number' && ` · ${money(last.summary.cost)}`}{' '}
+                  <button className="btn link small" onClick={() => setPage('run')}>{last.mode === 'agents' ? 'See the report' : 'See what it did'}</button></span>
               )}
               {capped && (
                 <div className="note">Last run stopped early. {capped}{' '}
@@ -160,6 +170,7 @@ export default function App() {
             <Inbox tick={tick} state={state} onChange={refresh} onReview={() => setPage('review')} startTab={page === 'ready' ? 1 : 0} />
           )}
           {page === 'board' && <Board tick={tick} state={state} onChange={refresh} />}
+          {page === 'run' && <RunPage state={state} onChange={refresh} />}
           {page === 'recap' && <RecapPage canScore={state.can_score} />}
           {page === 'profile' && <ProfilePage hasKey={state.has_key} />}
           {page === 'search' && <SearchPage />}

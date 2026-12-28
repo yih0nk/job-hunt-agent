@@ -7,6 +7,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 datas = [(os.path.join(ROOT, "jobhunt", "templates"), "jobhunt/templates"),
+         (os.path.join(ROOT, "jobhunt", "agents", "prompts"), "jobhunt/agents/prompts"),
          (os.path.join(ROOT, "web", "dist"), "web/dist")]
 binaries, hiddenimports = [], []
 for pkg in ("typst", "uvicorn", "anthropic", "keyring"):

@@ -81,14 +81,34 @@ def _add_column(conn: sqlite3.Connection, table: str, column: str, decl: str) ->
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
+# What each agent did during a run, in order, for the UI to show live. run_id 0 is agent work outside a run.
+EVENTS = """
+CREATE TABLE IF NOT EXISTS run_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL,              -- 1, 2, 3... within the run
+  ts REAL NOT NULL,
+  agent TEXT NOT NULL,               -- lead | scout | matcher | applier | tracker
+  job_id TEXT,                       -- the role the agent is working on, if any
+  type TEXT NOT NULL,                -- agent_start | tool_call | tool_result | note | agent_finish | error
+  summary TEXT NOT NULL DEFAULT '',  -- one short line for a person
+  cost REAL NOT NULL DEFAULT 0       -- USD this agent has spent so far
+);
+CREATE UNIQUE INDEX IF NOT EXISTS run_events_seq ON run_events(run_id, seq);
+CREATE INDEX IF NOT EXISTS run_events_job ON run_events(job_id);
+"""
+
 # Append only, never edit or reorder: PRAGMA user_version counts how many a database has had. Each must be safe to rerun.
 MIGRATIONS = [
     lambda c: c.executescript(SCHEMA),
     lambda c: _add_column(c, "jobs", "last_error", "TEXT DEFAULT ''"),
     lambda c: _add_column(c, "jobs", "outreach", "TEXT"),                        # contacts + drafted messages (JSON)
     lambda c: _add_column(c, "jobs", "score_attempts", "INTEGER NOT NULL DEFAULT 0"),  # failed scoring tries
+    lambda c: c.executescript(EVENTS),                                           # the agent trace
+    lambda c: _add_column(c, "runs", "mode", "TEXT NOT NULL DEFAULT 'quick'"),   # quick | agents
 ]
 BACKUPS_KEPT = 5
+EVENT_RUNS_KEPT = 30
 
 
 class SchemaTooNewError(RuntimeError):
@@ -339,9 +359,9 @@ class Store:
         }
 
     # --- runs -------------------------------------------------------------------
-    def start_run(self) -> int:
+    def start_run(self, mode: str = "quick") -> int:
         with _lock:
-            cur = self.conn.execute("INSERT INTO runs(started) VALUES(?)", (time.time(),))
+            cur = self.conn.execute("INSERT INTO runs(started, mode) VALUES(?, ?)", (time.time(), mode))
             self.conn.commit()
             return cur.lastrowid
 
@@ -354,12 +374,63 @@ class Store:
             self.conn.commit()
 
     def last_run(self) -> Optional[dict]:
-        rows = self._q("SELECT * FROM runs ORDER BY id DESC LIMIT 1")
+        return self.run()
+
+    def run(self, run_id: Optional[int] = None) -> Optional[dict]:
+        """One run by id, or the latest."""
+        rows = (self._q("SELECT * FROM runs WHERE id=?", (run_id,)) if run_id is not None
+                else self._q("SELECT * FROM runs ORDER BY id DESC LIMIT 1"))
         if not rows:
             return None
         d = dict(rows[0])
         d["summary"] = json.loads(d["summary"]) if d["summary"] else None
         return d
+
+    # --- agent trace ------------------------------------------------------------
+    def add_event(self, run_id: int, agent: str, type: str, summary: str, job_id: Optional[str] = None,
+                  cost: float = 0.0) -> int:
+        """Append one event; returns its sequence number within the run."""
+        with _lock:
+            seq = self.conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id=?", (run_id,)).fetchone()[0]
+            self.conn.execute("INSERT INTO run_events(run_id, seq, ts, agent, job_id, type, summary, cost) "
+                              "VALUES(?,?,?,?,?,?,?,?)", (run_id, seq, time.time(), agent, job_id, type, summary, cost))
+            self.conn.commit()
+            return seq
+
+    def events(self, run_id: int, after: int = 0, limit: int = 500) -> list[dict]:
+        """A run's events with seq > after, oldest first."""
+        return [dict(r) for r in self._q("SELECT * FROM run_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
+                                         (run_id, after, limit))]
+
+    def job_events(self, job_id: str, after: int = 0, limit: int = 500) -> list[dict]:
+        """Every event about one role, in or out of a run, with id > after, oldest first."""
+        return [dict(r) for r in self._q("SELECT * FROM run_events WHERE job_id=? AND id>? ORDER BY id LIMIT ?",
+                                         (job_id, after, limit))]
+
+    def agent_counts(self, run_id: int) -> dict[str, dict[str, int]]:
+        """{agent: {event type: count}} for a run."""
+        out: dict[str, dict[str, int]] = {}
+        for r in self._q("SELECT agent, type, COUNT(*) n FROM run_events WHERE run_id=? GROUP BY agent, type", (run_id,)):
+            out.setdefault(r["agent"], {})[r["type"]] = r["n"]
+        return out
+
+    def agent_costs(self, start: float, end: Optional[float] = None) -> dict[str, float]:
+        """{agent: USD} spent by agent calls in a time window."""
+        rows = self._q("SELECT kind, COALESCE(SUM(cost), 0) c FROM usage WHERE kind LIKE 'agent:%' AND ts >= ? AND ts <= ? "
+                       "GROUP BY kind", (start, end if end is not None else time.time() + 1))
+        return {r["kind"].split(":", 1)[1]: round(r["c"], 4) for r in rows}
+
+    def prune_events(self) -> None:
+        """Keep the trace of the newest runs, and a month of agent work done outside runs."""
+        with _lock:
+            self.conn.execute("DELETE FROM run_events WHERE run_id > 0 AND run_id <= "
+                              "(SELECT COALESCE(MAX(id), 0) FROM runs) - ?", (EVENT_RUNS_KEPT,))
+            self.conn.execute("DELETE FROM run_events WHERE run_id = 0 AND ts < ?", (time.time() - 30 * 86400,))
+            self.conn.commit()
+
+    def positions(self) -> list[dict]:
+        """id, company, title and status of every role, for duplicate checks."""
+        return [dict(r) for r in self._q("SELECT id, company, title, status FROM jobs")]
 
 
 def local_midnight(now: Optional[float] = None) -> float:

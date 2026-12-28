@@ -15,16 +15,17 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, llm, logos, logs, pipeline
+from . import __version__, agents, llm, logos, logs, pipeline
 from . import jd
 from .jd import resolve
+from .agents import orchestrator
 from .filters import job_id
 from .models import AnswerSet, LearnedAnswer, Preferences, Profile, Settings, Source
 from . import keystore
@@ -52,12 +53,38 @@ def run_due(s: Settings, last_run: Optional[dict], now: float, running: bool) ->
     return not last_run or now - last_run["started"] >= s.auto_run_hours * 3600
 
 
+def start_run(scan: bool = True, score: bool = True, draft: bool = True, asked: Optional[str] = None,
+              job_id: Optional[str] = None) -> dict:
+    """Start a run in the mode in effect: the agent team, or the quick pipeline (always, for local models or a bare scan)."""
+    mode = agents.mode(store.settings(), asked) if score or job_id else "quick"
+    if mode == "agents":
+        kind = "apply" if job_id else "full" if draft else "scan"
+        run_id = orchestrator.start(store, kind, job_id, do_scan=scan)
+        return {"started": run_id is not None, "mode": mode, "run_id": run_id}
+    if job_id:
+        return {"started": pipeline.queue_draft(store, job_id)["status"] == "drafting", "mode": mode, "run_id": None}
+    started = pipeline.run_in_background(store, do_scan=scan, do_score=score, **({} if draft else {"do_draft": False}))
+    return {"started": started, "mode": mode, "run_id": None}
+
+
+def _at_day_cap(s: Settings) -> bool:
+    """True when a per-day spend cap is already used up."""
+    if s.spend_cap_per != "day":
+        return False
+    try:
+        llm.check_spend(s)
+    except llm.SpendCapError:
+        return True
+    return False
+
+
 def _scheduler(stop: threading.Event) -> None:
     """Scan + score every `auto_run_hours` while the app is open."""
     while not stop.wait(60):
         try:
             if run_due(store.settings(), store.last_run(), time.time(), pipeline.progress.running):
-                pipeline.run_in_background(store)
+                # At a daily cap the lead can't start, so a scheduled run falls back to the free scan.
+                start_run(asked="quick" if _at_day_cap(store.settings()) else None)
         except Exception:
             log.exception("scheduled run check failed")
 
@@ -144,6 +171,8 @@ def state():
         "has_key": bool(settings and settings.api_key),
         "can_score": bool(settings and not llm.missing(settings, "score")),              # true with a local model and no key
         "can_draft": bool(settings and not llm.missing(settings, "tailor", "answers")),
+        "can_agents": bool(settings and agents.can_agents(settings)),                    # Claude for every step
+        "run_mode": agents.mode(settings) if settings else "quick",                      # the mode a run would use now
         "has_profile": bool(profile and profile.name and profile.experience),
         "has_sources": bool(prefs and any(s.enabled for s in prefs.sources)),
         "counts": store.counts(),
@@ -318,6 +347,7 @@ class SettingsView(BaseModel):
     local_model: str
     spend_cap_usd: float
     spend_cap_per: str
+    run_mode: str          # the saved choice; /api/state has the mode in effect
 
 
 def _settings_view(s: Settings) -> SettingsView:
@@ -326,7 +356,7 @@ def _settings_view(s: Settings) -> SettingsView:
                         model=s.model, score_model=s.score_model, effort=s.effort,
                         auto_run_hours=s.auto_run_hours, logos=s.logos, score_provider=s.score_provider,
                         draft_provider=s.draft_provider, local_url=s.local_url, local_model=s.local_model,
-                        spend_cap_usd=s.spend_cap_usd, spend_cap_per=s.spend_cap_per)
+                        spend_cap_usd=s.spend_cap_usd, spend_cap_per=s.spend_cap_per, run_mode=s.run_mode)
 
 
 @app.get("/api/settings")
@@ -347,6 +377,7 @@ class SettingsIn(BaseModel):
     local_model: Optional[str] = None
     spend_cap_usd: Optional[float] = None
     spend_cap_per: Optional[str] = None
+    run_mode: Optional[str] = None
 
 
 @app.put("/api/settings")
@@ -377,6 +408,8 @@ def put_settings(body: SettingsIn) -> SettingsView:
         s.spend_cap_set = True       # from here on a 0 is the user's own choice: no cap
     if body.spend_cap_per in ("run", "day"):
         s.spend_cap_per = body.spend_cap_per
+    if body.run_mode in ("agents", "quick"):
+        s.run_mode = body.run_mode
     store.put_settings(s)
     return _settings_view(s)
 
@@ -417,14 +450,65 @@ def test_settings():
 class RunIn(BaseModel):
     scan: bool = True
     score: bool = True
+    draft: bool = True                                    # false = scan and score only, no packages
+    mode: Optional[Literal["agents", "quick"]] = None     # None = the saved run mode
+    job_id: Optional[str] = None                          # draft this one role (agents: Applier, then Tracker)
 
 
 @app.post("/api/run")
 def run(body: RunIn):
-    if body.score:
+    if body.job_id:
+        if not store.job(body.job_id):
+            raise HTTPException(404, "No such job")
+        _need("tailor", "answers")
+        llm.preflight(store.settings(), "tailor", "answers")
+    elif body.score:
         _need("score")
-    started = pipeline.run_in_background(store, do_scan=body.scan, do_score=body.score)
-    return {"started": started, "progress": pipeline.progress.as_dict()}
+        s = store.settings()
+        if agents.mode(s, body.mode) == "agents" and _at_day_cap(s):
+            llm.check_spend(s)        # answered as 402: an agents run could not make its first call
+    out = start_run(body.scan, body.score, body.draft, body.mode, body.job_id)
+    return {**out, "progress": pipeline.progress.as_dict()}
+
+
+NO_RUN = {"id": None, "mode": "", "kind": "", "status": "none", "started": None, "finished": None, "cost": 0.0,
+          "agents": [], "report": None, "summary": None, "error": "", "capped": ""}
+
+
+@app.get("/api/runs/latest")
+def latest_run():
+    """The newest run: its status, each agent's status and cost, and the daily report once it is finished."""
+    return orchestrator.run_view(store) or NO_RUN
+
+
+@app.get("/api/runs/{run_id}")
+def get_run(run_id: int):
+    view = orchestrator.run_view(store, run_id)
+    if view is None:
+        raise HTTPException(404, "No such run")
+    return view
+
+
+def _events(rows: list[dict], key: str, after: int) -> dict:
+    return {"events": rows, "last": rows[-1][key] if rows else after}
+
+
+@app.get("/api/runs/{run_id}/events")
+def run_events(run_id: int, after: int = 0, limit: int = 500):
+    """What the agents did in a run, oldest first, from sequence number `after` on. Poll with the returned `last`."""
+    row = store.run(run_id)
+    if row is None:
+        raise HTTPException(404, "No such run")
+    out = _events(store.events(run_id, after, max(1, min(limit, 1000))), "seq", after)
+    return {"run_id": run_id, **out, "running": row["finished"] is None and orchestrator.live_run == run_id}
+
+
+@app.get("/api/jobs/{jid}/events")
+def job_events(jid: str, after: int = 0, limit: int = 500):
+    """What the agents did on one role, in a run or from the Draft button, from event id `after` on."""
+    if not store.job(jid):
+        raise HTTPException(404, "No such job")
+    return {"job_id": jid, **_events(store.job_events(jid, after, max(1, min(limit, 1000))), "id", after)}
 
 
 @app.get("/api/progress")
@@ -556,11 +640,12 @@ def score_job(jid: str):
 def draft_job(jid: str, background: bool = False):
     if not store.job(jid):
         raise HTTPException(404, "No such job")
+    team = agents.mode(store.settings()) == "agents"     # the Applier agent drafts it; otherwise the quick pipeline
     if background:
         _need("tailor", "answers")
         llm.preflight(store.settings(), "tailor", "answers")
-        return pipeline.queue_draft(store, jid)
-    return _llm_errors(lambda: pipeline.draft(store, jid))
+        return pipeline.queue_draft(store, jid, orchestrator.draft_one if team else None)
+    return _llm_errors(lambda: (orchestrator.draft_one if team else pipeline.draft)(store, jid))
 
 
 @app.post("/api/jobs/{jid}/outreach")

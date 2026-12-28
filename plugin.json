@@ -1,0 +1,40 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "job-hunt-agent",
+  "version": "0.1.0",
+  "description": "Recruiting pipeline: finds new roles, scores fit, and drafts a tailored resume and application answers for you to review. Never submits.",
+  "author": {
+    "name": "yih0nk",
+    "url": "https://github.com/yih0nk"
+  },
+  "homepage": "https://github.com/yih0nk/job-hunt-agent",
+  "repository": "https://github.com/yih0nk/job-hunt-agent",
+  "license": "MIT",
+  "keywords": [
+    "job-search",
+    "recruiting",
+    "resume",
+    "internships"
+  ],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/setup/SKILL.md",
+      "interface": {
+        "displayName": "Job Hunt Agent",
+        "shortDescription": "Find roles, score fit, draft applications for review",
+        "longDescription": "Recruiting pipeline: finds new roles, scores fit, and drafts a tailored resume and application answers for you to review. Never submits. You submit every application yourself.",
+        "developerName": "yih0nk",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://github.com/yih0nk/job-hunt-agent",
+        "defaultPrompt": [
+          "Set up job-hunt-agent in this folder.",
+          "Run recruit: scan for new roles and score them."
+        ]
+      }
+    }
+  }
+}

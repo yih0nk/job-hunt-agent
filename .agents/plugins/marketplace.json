@@ -1,0 +1,20 @@
+{
+  "name": "job-hunt-agent",
+  "interface": {
+    "displayName": "Job Hunt Agent"
+  },
+  "plugins": [
+    {
+      "name": "job-hunt-agent",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

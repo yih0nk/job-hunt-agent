@@ -12,7 +12,7 @@ import json
 import logging
 import re
 import urllib.error
-from typing import Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 import anthropic
 from pydantic import BaseModel, ValidationError
@@ -156,10 +156,41 @@ def _client(settings: Settings) -> anthropic.Anthropic:
     return anthropic.Anthropic(api_key=settings.api_key, max_retries=3)
 
 
+def model_params(settings: Settings, model: str) -> dict:
+    """Thinking, effort and refusal-fallback parameters for one model family."""
+    kwargs: dict = {}
+    # Haiku 4.5 takes neither adaptive thinking nor effort; every newer model takes both.
+    if not model.startswith("claude-haiku"):
+        kwargs["thinking"] = {"type": "adaptive"}
+        kwargs["output_config"] = {"effort": settings.effort}
+    if model.startswith(_FALLBACK_MODELS):
+        kwargs["betas"] = ["server-side-fallback-2026-07-01"]
+        kwargs["fallbacks"] = "default"
+    return kwargs
+
+
 def web_search_tool(model: str, max_uses: int) -> dict:
     """Anthropic's hosted web search with a hard cap on searches; Haiku takes the older tool version."""
     version = "web_search_20250305" if model.startswith("claude-haiku") else "web_search_20260209"
     return {"type": version, "name": "web_search", "max_uses": max_uses}
+
+
+def send(settings: Settings, kind: str, model: str, request: Callable[[anthropic.Anthropic], Any]) -> tuple[Any, float]:
+    """One paid request: the spend gate, the SDK's errors in plain words, then the usage recorded. Returns (response, cost)."""
+    check_spend(settings)
+    try:
+        resp = request(_client(settings))
+    except anthropic.AuthenticationError as e:
+        raise LLMError("The API key was rejected. Check it in Settings.") from e
+    except anthropic.RateLimitError as e:
+        raise LLMError("Rate limited by the Anthropic API. Try again in a minute.") from e
+    except anthropic.APIStatusError as e:
+        raise LLMError(f"Anthropic API error {e.status_code}: {e.message}") from e
+    except anthropic.APIConnectionError as e:
+        raise LLMError("Could not reach the Anthropic API. Check your connection.") from e
+    except ValidationError as e:  # the SDK validates the structured reply against `out`
+        raise BadOutputError("The model's response didn't match the expected format. Try again.") from e
+    return resp, _record(kind, resp.model or model, resp.usage)
 
 
 def _call(settings: Settings, system: list[dict], content: list[dict] | str,
@@ -169,31 +200,12 @@ def _call(settings: Settings, system: list[dict], content: list[dict] | str,
     if uses_local(settings, kind) and not tools and isinstance(content, str):
         return _call_local(settings, system, content, out, kind)
     messages: list[dict] = [{"role": "user", "content": content}]
-    kwargs: dict = dict(model=model, max_tokens=max_tokens, system=system, output_format=out)
+    kwargs: dict = dict(model=model, max_tokens=max_tokens, system=system, output_format=out,
+                        **model_params(settings, model))
     if tools:
         kwargs["tools"] = tools
-    # Haiku 4.5 takes neither adaptive thinking nor effort; every newer model takes both.
-    if not model.startswith("claude-haiku"):
-        kwargs["thinking"] = {"type": "adaptive"}
-        kwargs["output_config"] = {"effort": settings.effort}
-    if model.startswith(_FALLBACK_MODELS):
-        kwargs["betas"] = ["server-side-fallback-2026-07-01"]
-        kwargs["fallbacks"] = "default"
     for _ in range(5):  # server tools (web search) can pause a long turn; resume it
-        check_spend(settings)
-        try:
-            resp = _client(settings).beta.messages.parse(messages=messages, **kwargs)
-        except anthropic.AuthenticationError as e:
-            raise LLMError("The API key was rejected. Check it in Settings.") from e
-        except anthropic.RateLimitError as e:
-            raise LLMError("Rate limited by the Anthropic API. Try again in a minute.") from e
-        except anthropic.APIStatusError as e:
-            raise LLMError(f"Anthropic API error {e.status_code}: {e.message}") from e
-        except anthropic.APIConnectionError as e:
-            raise LLMError("Could not reach the Anthropic API. Check your connection.") from e
-        except ValidationError as e:  # the SDK validates the structured reply against `out`
-            raise BadOutputError("The model's response didn't match the expected format. Try again.") from e
-        _record(kind, resp.model or model, resp.usage)
+        resp, _cost = send(settings, kind, model, lambda c: c.beta.messages.parse(messages=messages, **kwargs))
         if resp.stop_reason != "pause_turn":
             break
         messages = messages + [{"role": "assistant", "content": [

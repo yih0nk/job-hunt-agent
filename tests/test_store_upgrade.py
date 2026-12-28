@@ -111,7 +111,7 @@ def test_main_exits_with_one_clear_line_on_a_newer_database(tmp_path, monkeypatc
         c.execute(f"PRAGMA user_version = {LATEST + 5}")
     monkeypatch.setenv("JOBHUNT_HOME", str(tmp_path))
     monkeypatch.setattr(sys, "argv", ["jobhunt", "--no-browser", "--port", "1"])
-    monkeypatch.delitem(sys.modules, "jobhunt.server")             # so starting up opens the database again
+    monkeypatch.delitem(sys.modules, "jobhunt.server", raising=False)   # so starting up opens the database again
     with pytest.raises(SystemExit) as e:
         main.main()
     err = capsys.readouterr().err

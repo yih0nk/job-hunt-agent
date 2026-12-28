@@ -8,11 +8,12 @@ import RecapPage from './pages/Recap'
 import ProfilePage from './pages/Profile'
 import SearchPage from './pages/Search'
 import SettingsPage from './pages/Settings'
+import RunPage from './pages/Run'
 import { ErrorBox, LoadError, money, Spinner } from './ui'
 import { needsModel, OpenSettings } from './setup'
 import Logo from './Logo'
 
-type Page = 'inbox' | 'ready' | 'review' | 'board' | 'recap' | 'profile' | 'search' | 'settings'
+type Page = 'inbox' | 'ready' | 'review' | 'board' | 'run' | 'recap' | 'profile' | 'search' | 'settings'
 
 export default function App() {
   const [state, setState] = useState<AppState | null>(null)
@@ -112,6 +113,7 @@ export default function App() {
         {nav('inbox', 'Inbox', c.review)}
         {nav('ready', 'Ready to submit', ready)}
         {nav('board', 'Tracker', tracked)}
+        {nav('run', 'Latest run')}
         {nav('recap', 'Season recap')}
         {nav('profile', 'Profile')}
         {nav('search', 'Search & sources')}
@@ -160,6 +162,7 @@ export default function App() {
             <Inbox tick={tick} state={state} onChange={refresh} onReview={() => setPage('review')} startTab={page === 'ready' ? 1 : 0} />
           )}
           {page === 'board' && <Board tick={tick} state={state} onChange={refresh} />}
+          {page === 'run' && <RunPage state={state} onChange={refresh} />}
           {page === 'recap' && <RecapPage canScore={state.can_score} />}
           {page === 'profile' && <ProfilePage hasKey={state.has_key} />}
           {page === 'search' && <SearchPage />}

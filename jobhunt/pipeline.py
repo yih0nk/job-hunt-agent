@@ -56,31 +56,41 @@ def scan(store: Store) -> dict:
     for src in sources:
         progress.message = f"Scanning {src.name or src.repo or src.board}"
         try:
-            rows = fetch_source(src)
+            scan_source(store, src, prefs, tracked, counts)
         except Exception as e:
-            log.warning("source failed kind=%s name=%s: %s", src.kind, src.name or src.board or src.repo, logs.brief(e))
-            counts["source_errors"].append(f"{src.name or src.kind}: {e}")
-            progress.errors.append(f"Source failed: {src.name or src.kind}: {e}")
-            progress.done += 1
-            continue
-        for row in rows:
-            counts["scanned"] += 1
-            ok, why = passes(row, prefs)
-            if not ok:
-                counts["dropped"][why] = counts["dropped"].get(why, 0) + 1
-                continue
-            jid = job_id(row["company"], row["title"], row.get("location", ""))
-            if store.has_job(jid):
-                continue
-            if any(same_position((row["company"], row["title"]), t) for t in tracked):
-                counts["already_tracked"] += 1
-                continue
-            store.insert_job({**row, "id": jid})
-            if row.get("description"):
-                store.update_job(jid, description=row["description"], resolved_url=row.get("url", ""))
-            counts["new"] += 1
+            note_source_error(src, e, counts)
         progress.done += 1
     return counts
+
+
+def scan_source(store: Store, src, prefs, tracked: list, counts: dict) -> list[dict]:
+    """Fetch one source, filter and dedup its rows, and store the new roles. Adds to counts; raises if the fetch fails."""
+    new = []
+    for row in fetch_source(src):
+        counts["scanned"] += 1
+        ok, why = passes(row, prefs)
+        if not ok:
+            counts["dropped"][why] = counts["dropped"].get(why, 0) + 1
+            continue
+        jid = job_id(row["company"], row["title"], row.get("location", ""))
+        if store.has_job(jid):
+            continue
+        if any(same_position((row["company"], row["title"]), t) for t in tracked):
+            counts["already_tracked"] += 1
+            continue
+        store.insert_job({**row, "id": jid})
+        if row.get("description"):
+            store.update_job(jid, description=row["description"], resolved_url=row.get("url", ""))
+        counts["new"] += 1
+        new.append({"id": jid, "company": row["company"], "title": row["title"], "location": row.get("location", "")})
+    return new
+
+
+def note_source_error(src, e: Exception, counts: dict) -> None:
+    """Record a source that could not be read; the scan carries on with the others."""
+    log.warning("source failed kind=%s name=%s: %s", src.kind, src.name or src.board or src.repo, logs.brief(e))
+    counts["source_errors"].append(f"{src.name or src.kind}: {e}")
+    progress.errors.append(f"Source failed: {src.name or src.kind}: {e}")
 
 
 # --- Matcher ------------------------------------------------------------------------

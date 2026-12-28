@@ -105,6 +105,7 @@ MIGRATIONS = [
     lambda c: _add_column(c, "jobs", "outreach", "TEXT"),                        # contacts + drafted messages (JSON)
     lambda c: _add_column(c, "jobs", "score_attempts", "INTEGER NOT NULL DEFAULT 0"),  # failed scoring tries
     lambda c: c.executescript(EVENTS),                                           # the agent trace
+    lambda c: _add_column(c, "runs", "mode", "TEXT NOT NULL DEFAULT 'quick'"),   # quick | agents
 ]
 BACKUPS_KEPT = 5
 EVENT_RUNS_KEPT = 30
@@ -358,9 +359,9 @@ class Store:
         }
 
     # --- runs -------------------------------------------------------------------
-    def start_run(self) -> int:
+    def start_run(self, mode: str = "quick") -> int:
         with _lock:
-            cur = self.conn.execute("INSERT INTO runs(started) VALUES(?)", (time.time(),))
+            cur = self.conn.execute("INSERT INTO runs(started, mode) VALUES(?, ?)", (time.time(), mode))
             self.conn.commit()
             return cur.lastrowid
 

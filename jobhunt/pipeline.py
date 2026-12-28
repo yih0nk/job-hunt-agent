@@ -168,7 +168,7 @@ def score_new(store: Store, limit: int = 60, workers: int = 4) -> dict:
             llm.preflight(store.settings(), "score")   # at the cap: skip before fetching anything
             out = score_one(store, j["id"])
             counts["scored"] += 1
-            if out["status"] in counts:
+            if out["status"] in ("review", "ineligible"):
                 counts[out["status"]] += 1
         except llm.SpendCapError:
             counts["capped"] += 1          # stays 'new'; scored on a later run

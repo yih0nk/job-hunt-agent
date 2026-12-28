@@ -1,6 +1,7 @@
 """Shared test doubles: a mocked Anthropic transport and a mocked urllib transport."""
 import email
 import io
+import itertools
 import json
 import socket
 import urllib.request
@@ -57,3 +58,54 @@ def fake_dns(monkeypatch, table: dict):
             ips = [host]
         return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ips]
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+# --- a scripted model for the agent loop ----------------------------------------------
+
+_ids = itertools.count(1)
+
+
+def text(t: str) -> dict:
+    return {"type": "text", "text": t}
+
+
+def tool_use(name: str, input: dict | None = None, id: str | None = None) -> dict:
+    return {"type": "tool_use", "id": id or f"toolu_{next(_ids)}", "name": name, "input": input or {}}
+
+
+def reply(*content: dict, stop: str | None = None, usage: dict | None = None, **extra) -> dict:
+    """One model turn. stop defaults to tool_use when the turn calls a tool, else end_turn; extra = other response fields."""
+    stop = stop or ("tool_use" if any(b["type"] == "tool_use" for b in content) else "end_turn")
+    return {"content": list(content), "stop_reason": stop, "usage": usage, "extra": extra}
+
+
+def scripted_client(script, captured: list, usage: dict | None = None):
+    """A client that answers from a script: a list of reply() turns in order, or a function of the request body."""
+    turns = iter(script) if isinstance(script, list) else None
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        if turns is None:
+            turn = script(body)
+        else:
+            turn = next(turns, None)
+            if turn is None:
+                raise AssertionError("the agent sent more requests than the script has turns")
+        return httpx2.Response(200, json={
+            "id": f"msg_{len(captured)}", "type": "message", "role": "assistant", "model": body["model"],
+            "content": turn["content"], "stop_reason": turn["stop_reason"], "stop_sequence": None,
+            "usage": turn.get("usage") or usage or {"input_tokens": 10, "output_tokens": 10}, **turn.get("extra", {})})
+    return anthropic.Anthropic(api_key="test", max_retries=0,
+                               http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)))
+
+
+def results(body: dict) -> list[dict]:
+    """The tool_result blocks in a request's last message."""
+    last = body["messages"][-1]["content"]
+    return [b for b in last if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(last, list) else []
+
+
+def turns_taken(body: dict) -> int:
+    """How many turns the model has already taken in this conversation."""
+    return sum(m["role"] == "assistant" for m in body["messages"])

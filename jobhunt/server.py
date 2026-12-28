@@ -67,12 +67,24 @@ def start_run(scan: bool = True, score: bool = True, draft: bool = True, asked: 
     return {"started": started, "mode": mode, "run_id": None}
 
 
+def _at_day_cap(s: Settings) -> bool:
+    """True when a per-day spend cap is already used up."""
+    if s.spend_cap_per != "day":
+        return False
+    try:
+        llm.check_spend(s)
+    except llm.SpendCapError:
+        return True
+    return False
+
+
 def _scheduler(stop: threading.Event) -> None:
     """Scan + score every `auto_run_hours` while the app is open."""
     while not stop.wait(60):
         try:
             if run_due(store.settings(), store.last_run(), time.time(), pipeline.progress.running):
-                start_run()
+                # At a daily cap the lead can't start, so a scheduled run falls back to the free scan.
+                start_run(asked="quick" if _at_day_cap(store.settings()) else None)
         except Exception:
             log.exception("scheduled run check failed")
 
@@ -452,6 +464,9 @@ def run(body: RunIn):
         llm.preflight(store.settings(), "tailor", "answers")
     elif body.score:
         _need("score")
+        s = store.settings()
+        if agents.mode(s, body.mode) == "agents" and _at_day_cap(s):
+            llm.check_spend(s)        # answered as 402: an agents run could not make its first call
     out = start_run(body.scan, body.score, body.draft, body.mode, body.job_id)
     return {**out, "progress": pipeline.progress.as_dict()}
 

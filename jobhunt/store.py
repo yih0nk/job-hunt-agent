@@ -374,7 +374,12 @@ class Store:
             self.conn.commit()
 
     def last_run(self) -> Optional[dict]:
-        rows = self._q("SELECT * FROM runs ORDER BY id DESC LIMIT 1")
+        return self.run()
+
+    def run(self, run_id: Optional[int] = None) -> Optional[dict]:
+        """One run by id, or the latest."""
+        rows = (self._q("SELECT * FROM runs WHERE id=?", (run_id,)) if run_id is not None
+                else self._q("SELECT * FROM runs ORDER BY id DESC LIMIT 1"))
         if not rows:
             return None
         d = dict(rows[0])

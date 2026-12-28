@@ -230,7 +230,7 @@ US_STATES = {  # abbreviation -> name
     "SD": "south dakota", "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont",
     "VA": "virginia", "WA": "washington", "WV": "west virginia", "WI": "wisconsin",
     "WY": "wyoming", "DC": "district of columbia"}
-# States that contain an accepted metro (or border one): never "obviously out".
+# Soft rule default for `locations.ok_states`: states never treated as "obviously out".
 OK_STATES = {"CA", "WA", "NY", "NJ"}
 FOREIGN = ["united kingdom", "uk", "london", "england", "ireland", "dublin", "germany",
            "berlin", "munich", "france", "paris", "netherlands", "amsterdam", "rotterdam",
@@ -246,7 +246,7 @@ FOREIGN = ["united kingdom", "uk", "london", "england", "ireland", "dublin", "ge
 AMBIGUOUS = re.compile(r"locations|multiple|various|several|anywhere|remote|hybrid|"
                        r"united states|\busa?\b|north america|nationwide|tbd|flexible", re.I)
 
-def loc_obviously_out(loc, accept_canada=True, accept_all_us=False):
+def loc_obviously_out(loc, accept_canada=True, accept_all_us=False, ok_states=OK_STATES):
     """True only when the location names places and ALL of them are outside the
     accepted area. Empty, truncated, multi-site, or unparseable cells return False.
     accept_all_us: every US state counts as accepted (only foreign places drop)."""
@@ -258,7 +258,7 @@ def loc_obviously_out(loc, accept_canada=True, accept_all_us=False):
     found_out, found_ok = False, False
     for ab, name in US_STATES.items():
         if re.search(r"(?<![A-Za-z])" + ab + r"(?![A-Za-z])", loc) or name in loc_l:
-            if accept_all_us or ab in OK_STATES:
+            if accept_all_us or ab in ok_states:
                 found_ok = True
             else:
                 found_out = True
@@ -301,7 +301,7 @@ METROS = {
                       "allen", "mckinney", "lewisville", "westlake", "farmers branch",
                       "garland", "denton", "southlake", "roanoke"], [], {}),
 }
-# Short aliases that only ever mean an allowed place.
+# Default for `locations.allowlist.aliases`: short names that are always accepted.
 ALLOWED_ALIASES = ["SF", "LA", "NYC", "DFW", "Bay Area", "Silicon Valley", "SoCal"]
 CANADA = re.compile(r"canada|\b(on|bc|qc|ab)\b|ontario|british columbia|quebec|alberta|"
                     r"toronto|vancouver|waterloo|montreal|ottawa|calgary", re.I)
@@ -358,7 +358,7 @@ def loc_allowed(loc, allow):
     if allow.get("us_remote", True) and REMOTE.search(loc) and \
             (not foreign_named(loc) or re.search(r"united states|\bus\b|\busa\b", loc, re.I)):
         return True
-    if loc_match(loc, ALLOWED_ALIASES):
+    if loc_match(loc, allow.get("aliases", ALLOWED_ALIASES)):
         return True
     dc = bool(DC.search(loc))
     loc = DC.sub(" ", loc)
@@ -408,7 +408,8 @@ def matches(row, prefs):
     if loc_match(row["location"], accept):
         return True
     if loc_obviously_out(row["location"], prefs["locations"].get("accept_canada", True),
-                         prefs["locations"].get("accept_all_us", False)):
+                         prefs["locations"].get("accept_all_us", False),
+                         set(prefs["locations"].get("ok_states", OK_STATES))):
         return False
     return True
 

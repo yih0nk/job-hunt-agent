@@ -15,16 +15,17 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, llm, logos, logs, pipeline
+from . import __version__, agents, llm, logos, logs, pipeline
 from . import jd
 from .jd import resolve
+from .agents import orchestrator
 from .filters import job_id
 from .models import AnswerSet, LearnedAnswer, Preferences, Profile, Settings, Source
 from . import keystore
@@ -52,12 +53,26 @@ def run_due(s: Settings, last_run: Optional[dict], now: float, running: bool) ->
     return not last_run or now - last_run["started"] >= s.auto_run_hours * 3600
 
 
+def start_run(scan: bool = True, score: bool = True, draft: bool = True, asked: Optional[str] = None,
+              job_id: Optional[str] = None) -> dict:
+    """Start a run in the mode in effect: the agent team, or the quick pipeline (always, for local models or a bare scan)."""
+    mode = agents.mode(store.settings(), asked) if score or job_id else "quick"
+    if mode == "agents":
+        kind = "apply" if job_id else "full" if draft else "scan"
+        run_id = orchestrator.start(store, kind, job_id, do_scan=scan)
+        return {"started": run_id is not None, "mode": mode, "run_id": run_id}
+    if job_id:
+        return {"started": pipeline.queue_draft(store, job_id)["status"] == "drafting", "mode": mode, "run_id": None}
+    started = pipeline.run_in_background(store, do_scan=scan, do_score=score, **({} if draft else {"do_draft": False}))
+    return {"started": started, "mode": mode, "run_id": None}
+
+
 def _scheduler(stop: threading.Event) -> None:
     """Scan + score every `auto_run_hours` while the app is open."""
     while not stop.wait(60):
         try:
             if run_due(store.settings(), store.last_run(), time.time(), pipeline.progress.running):
-                pipeline.run_in_background(store)
+                start_run()
         except Exception:
             log.exception("scheduled run check failed")
 
@@ -144,6 +159,8 @@ def state():
         "has_key": bool(settings and settings.api_key),
         "can_score": bool(settings and not llm.missing(settings, "score")),              # true with a local model and no key
         "can_draft": bool(settings and not llm.missing(settings, "tailor", "answers")),
+        "can_agents": bool(settings and agents.can_agents(settings)),                    # Claude for every step
+        "run_mode": agents.mode(settings) if settings else "quick",                      # the mode a run would use now
         "has_profile": bool(profile and profile.name and profile.experience),
         "has_sources": bool(prefs and any(s.enabled for s in prefs.sources)),
         "counts": store.counts(),
@@ -421,14 +438,22 @@ def test_settings():
 class RunIn(BaseModel):
     scan: bool = True
     score: bool = True
+    draft: bool = True                                    # false = scan and score only, no packages
+    mode: Optional[Literal["agents", "quick"]] = None     # None = the saved run mode
+    job_id: Optional[str] = None                          # draft this one role (agents: Applier, then Tracker)
 
 
 @app.post("/api/run")
 def run(body: RunIn):
-    if body.score:
+    if body.job_id:
+        if not store.job(body.job_id):
+            raise HTTPException(404, "No such job")
+        _need("tailor", "answers")
+        llm.preflight(store.settings(), "tailor", "answers")
+    elif body.score:
         _need("score")
-    started = pipeline.run_in_background(store, do_scan=body.scan, do_score=body.score)
-    return {"started": started, "progress": pipeline.progress.as_dict()}
+    out = start_run(body.scan, body.score, body.draft, body.mode, body.job_id)
+    return {**out, "progress": pipeline.progress.as_dict()}
 
 
 @app.get("/api/progress")

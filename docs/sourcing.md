@@ -98,7 +98,7 @@ Every kind was exercised against real boards before this shipped. What that foun
 | BambooHR | ✅ shape (`{meta, result}`, via `auvik`) | unknown subdomains serve BambooHR's marketing homepage with a 200 — now a clear error |
 | Recruitee | ✅ shypple, 10 | **bug fixed**: `published_at` is `"2026-09-16 12:36:47 UTC"`, not ISO; dates parsed as unknown before |
 | careers_page | ⚠️ listing pages rarely inline JobPosting | per-job pages do; detect only proposes this kind when postings are actually present |
-| Curated lists / ECR | ✅ 1,910 / 1,981 | the author's real funnel: 1,910 → 131 new, no errors |
+| Curated lists / ECR | ✅ 1,910 / 1,981 | one real run: 1,910 → 131 new, no errors |
 
 Two product changes came out of it:
 

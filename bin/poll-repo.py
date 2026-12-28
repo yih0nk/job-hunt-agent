@@ -268,8 +268,8 @@ def loc_obviously_out(loc, accept_canada=True, accept_all_us=False, ok_states=OK
     return found_out and not found_ok
 
 # --- Location allowlist (2026-10-14) -------------------------------------------
-# Yihan: only all of CA and WA, plus the NYC, Boston, Chicago, Austin and Dallas metros.
-# US-remote and Canada still pass. A multi-city cell passes if ANY city is allowed.
+# Strict mode: only the states, metros and aliases named in `locations.allowlist`, plus
+# US-remote and Canada unless switched off. A multi-city cell passes if ANY city is allowed.
 # Enabled by `locations.allowlist` in preferences.yaml (replaces accept_all_us).
 # Each metro city carries its state so "Cambridge, UK", "Arlington, VA", "Burlington, VT"
 # and "Lexington, KY" don't sneak in. A metro city named with no state at all is trusted.
@@ -538,7 +538,7 @@ def load_applied(tracker_path):
     """Parse a markdown tracker into a list of (company_norm, role_tokens).
 
     Column positions come from each table's header row, so both layouts work:
-    the authoritative wiki/career tracker (| # | Company | Role | ...) and the
+    the submitted-applications tracker (| # | Company | Role | ...) and the
     packages tracker (| Company | Role | ...). role_tokens is None when the
     tracker doesn't know the role (e.g. a generic confirmation email), which
     is_tracked treats as matching every role at that company.
@@ -582,8 +582,8 @@ def _unspecified_role(role):
     """Role tokens for a tracker cell that mentions "unspecified".
 
     "Software Engineering Intern (req unspecified)" still names the role; only the req id
-    is missing, so it matches SWE-intern postings and nothing else (Google's six rows used
-    to block all 73 Google internships, incl. the 2027 FDE intern). "Intern – role
+    is missing, so it matches SWE-intern postings and nothing else (a few such rows used
+    to block every internship at that company). "Intern – role
     unspecified in confirmation" names nothing, so it returns None and blocks the company.
     """
     title = re.sub(r"\([^)]*unspecified[^)]*\)", " ", role, flags=re.I)
@@ -632,9 +632,8 @@ def main():
     seen = set(json.loads(seen_path.read_text())) if seen_path.exists() else set()
 
     # Tracker is the source of truth for already-applied / already-drafted positions
-    # (covers manual applications and the inbox sweep). Filter them out at scan time.
-    # tracker_path = authoritative submitted applications (wiki/career); packages_tracker_path
-    # = tailored packages (wiki/my-work/career). Read both.
+    # (covers applications made outside the pipeline). Filter them out at scan time.
+    # tracker_path = submitted applications; packages_tracker_path = tailored packages.
     applied = []
     for key in ("tracker_path", "packages_tracker_path"):
         if prefs.get(key):

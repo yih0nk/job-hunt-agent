@@ -309,6 +309,8 @@ details.fold > .fold-body { padding: 0 16px 16px; }
   border-radius: var(--radius); font-weight: 700; z-index: 50; box-shadow: 3px 3px 0 var(--yellow); }
 
 /* --- runs: the agent team, its trace, the daily report ---------------------------- */
+input[type=radio] { accent-color: var(--ink); width: 16px; height: 16px; margin: 2px 0 0; flex: none; }
+label.check.top { align-items: flex-start; gap: 9px; }
 .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 10px; }
 .agent { border: 1.5px solid var(--line); border-radius: var(--radius); padding: 11px 12px; display: flex; flex-direction: column; gap: 5px;
   transition: border-color 120ms, box-shadow 120ms; }

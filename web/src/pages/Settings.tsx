@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { api, type AppState, type SettingsPatch, type SettingsView } from '../api'
 import { copy, Cost, ErrorBox, Field, LoadError, money, Spinner } from '../ui'
 import { useLoad } from '../useLoad'
+import { agentsBlocked } from '../agents'
 import { MODELS } from './Onboarding'
 
 const KIND_LABEL: Record<string, string> = {
   score: 'Scoring roles', tailor: 'Tailoring resumes', answers: 'Drafting answers', parse: 'Importing resumes',
+  'agent:lead': 'Lead agent: planning runs', 'agent:scout': 'Scout agent: finding roles', 'agent:matcher': 'Matcher agent: scoring roles',
+  'agent:applier': 'Applier agent: drafting packages', 'agent:tracker': 'Tracker agent: daily reports',
 }
 
 function ModelSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
@@ -65,6 +68,7 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
     else setDiagError("Couldn't copy the report to the clipboard. Use Save report instead.")
   }
   const cap = usage?.cap
+  const blocked = state.can_agents ? '' : agentsBlocked(s) || 'it needs Claude for both scoring and drafting.'
 
   return (
     <div className="page">
@@ -101,6 +105,28 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
       <LocalModel s={s} save={save} />
 
       <div className="card stack">
+        <div className="card-head"><h2>Run mode</h2><p>How Find &amp; score does its work.</p></div>
+        <div className="stack" style={{ gap: 10 }} role="radiogroup" aria-label="Run mode">
+          <label className="check top" style={state.can_agents ? undefined : { cursor: 'default' }}>
+            <input type="radio" name="run-mode" checked={s.run_mode === 'agents'} disabled={busy || !state.can_agents}
+              onChange={() => save({ run_mode: 'agents' })} />
+            <span><b>Agents</b> <span className="muted">A lead agent and four helpers find roles, score each one, draft packages
+              for the best fits and write a daily report, and you can follow every step. Costs more per run than quick mode.</span></span>
+          </label>
+          <label className="check top">
+            <input type="radio" name="run-mode" checked={s.run_mode === 'quick'} disabled={busy}
+              onChange={() => save({ run_mode: 'quick' })} />
+            <span><b>Quick</b> <span className="muted">One fixed pass that scans, scores and drafts, with no step-by-step view and
+              no daily report. Costs less, and it is the only mode a local model can use.</span></span>
+          </label>
+        </div>
+        {blocked && (
+          <div className="note small">Agents mode isn't available: {blocked}
+            {s.run_mode === 'agents' && ' Until then, runs use quick mode.'}</div>
+        )}
+      </div>
+
+      <div className="card stack">
         <h2>Automatic runs</h2>
         <Field label="Find & score new roles" hint="Only while the app is open. Each run scores up to 60 new roles.">
           <select value={s.auto_run_hours} onChange={e => save({ auto_run_hours: Number(e.target.value) })}>
@@ -123,7 +149,7 @@ export default function SettingsPage({ state, onChange, onRerunSetup }: {
               <div><div className="small muted">All time</div><div className="score" style={{ textAlign: 'left' }}><Cost usd={usage.all_time} approx={usage.estimated} /></div></div>
             </div>
             {Object.keys(usage.by_kind_30d).length > 0 && (
-              <div className="bars" style={{ gridTemplateColumns: '160px 1fr 70px' }}>
+              <div className="bars" style={{ gridTemplateColumns: 'minmax(160px, auto) 1fr 70px' }}>
                 {Object.entries(usage.by_kind_30d).map(([k, v]) => (
                   <div key={k} style={{ display: 'contents' }}>
                     <span className="small">{KIND_LABEL[k] ?? k}</span>

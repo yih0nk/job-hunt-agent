@@ -450,15 +450,15 @@ def rerender(store: Store, job_id_: str, tailored: dict) -> dict:
 
 # --- Background drafting (review mode hands roles off and moves on) ------------------
 
-_drafts: "queue.Queue[tuple[str, str]]" = queue.Queue()
+_drafts: "queue.Queue[tuple]" = queue.Queue()   # (job id, status to restore on failure, drafting function or None)
 _draft_worker: threading.Thread | None = None
 
 
 def _draft_loop(store: Store) -> None:
     while True:
-        jid, prev = _drafts.get()
+        jid, prev, work = _drafts.get()
         try:
-            draft(store, jid)
+            (work or draft)(store, jid)
         except Exception as e:
             log.warning("background draft of job %s failed: %s", jid, logs.brief(e), exc_info=not isinstance(e, llm.LLMError))
             store.update_job(jid, status=prev, last_error=str(e)[:500])
@@ -466,8 +466,8 @@ def _draft_loop(store: Store) -> None:
             _drafts.task_done()
 
 
-def queue_draft(store: Store, jid: str) -> dict:
-    """Mark a role as drafting and draft it on a single background worker."""
+def queue_draft(store: Store, jid: str, work=None) -> dict:
+    """Mark a role as drafting and draft it on a single background worker (with `work`, else the quick pipeline)."""
     global _draft_worker
     job = store.job(jid)
     prev = job["status"] if job["status"] != "drafting" else "review"
@@ -475,7 +475,7 @@ def queue_draft(store: Store, jid: str) -> dict:
     if _draft_worker is None or not _draft_worker.is_alive():
         _draft_worker = threading.Thread(target=_draft_loop, args=(store,), daemon=True)
         _draft_worker.start()
-    _drafts.put((jid, prev))
+    _drafts.put((jid, prev, work))
     return store.job(jid)
 
 

@@ -308,6 +308,21 @@ details.fold > .fold-body { padding: 0 16px 16px; }
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 9px 16px;
   border-radius: var(--radius); font-weight: 700; z-index: 50; box-shadow: 3px 3px 0 var(--yellow); }
 
+/* --- runs: the agent team, its trace, the daily report ---------------------------- */
+.trace { max-height: 440px; overflow: auto; border: 1.5px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.trace:focus-visible { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+.trace-row { display: grid; grid-template-columns: 80px 74px 1fr; gap: 10px; padding: 6px 12px; border-top: var(--hair); align-items: baseline;
+  font-size: 13px; }
+.trace.by-role .trace-row { grid-template-columns: 80px 74px minmax(0, 190px) 1fr; }
+.trace-row:first-child { border-top: none; }
+.trace-row .when { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+.trace-row .about { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trace-row .what { min-width: 0; overflow-wrap: anywhere; }
+.trace-row.step .what { color: var(--muted); }
+.trace-row.end .what { font-weight: 600; }
+.trace-row.bad { background: color-mix(in srgb, var(--red) 14%, var(--panel)); }
+.trace-none { padding: 18px 12px; text-align: center; }
+
 /* --- resume receipts -------------------------------------------------------------- */
 .receipt-head { display: flex; gap: 12px; align-items: center; border: var(--border); border-radius: var(--radius);
   background: var(--mint); color: var(--on-pop); padding: 10px 14px; box-shadow: var(--shadow); }

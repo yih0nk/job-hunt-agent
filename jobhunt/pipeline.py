@@ -225,12 +225,23 @@ def draft(store: Store, job_id_: str) -> dict:
     posting = jd.fetch_posting(url, job.get("company", "")) if url else {"questions": []}
 
     tailored = llm.tailor(settings, profile, prefs, job)
-    out_dir = packages_dir() / f"{_slug(job['company'])}-{_slug(job['title'])}-{job['id'][:6]}"
-    name = _slug(profile.name or "resume").replace("-", "_") or "resume"
-    pdf, pages = fit_page(profile, tailored, out_dir / f"{name}_resume.pdf")
+    pdf, pages = fit_page(profile, tailored, package_pdf(profile, job))
     pdf, pages = one_line_bullets(settings, profile, prefs, tailored, pdf, pages)
 
     ans = llm.answers(settings, profile, prefs, job, posting.get("questions"))
+    return save_package(store, job["id"], url, pdf, pages, tailored, ans, "ats" if posting.get("questions") else "generic")
+
+
+def package_pdf(profile, job: dict) -> Path:
+    """Where a role's tailored resume PDF is written."""
+    out_dir = packages_dir() / f"{_slug(job['company'])}-{_slug(job['title'])}-{job['id'][:6]}"
+    name = _slug(profile.name or "resume").replace("-", "_") or "resume"
+    return out_dir / f"{name}_resume.pdf"
+
+
+def save_package(store: Store, job_id_: str, url: str, pdf: Path, pages: int, tailored: TailoredResume, ans,
+                 questions_source: str) -> dict:
+    """Store a review-ready package on a role and mark it drafted."""
     package = {
         "created": time.time(),
         "resolved_url": url,
@@ -238,10 +249,10 @@ def draft(store: Store, job_id_: str) -> dict:
         "pages": pages,
         "tailored": tailored.model_dump(),
         "answers": ans.model_dump(),
-        "questions_source": "ats" if posting.get("questions") else "generic",
+        "questions_source": questions_source,
     }
-    store.update_job(job["id"], package=package, status="drafted", resolved_url=url)
-    return store.job(job["id"])
+    store.update_job(job_id_, package=package, status="drafted", resolved_url=url)
+    return store.job(job_id_)
 
 
 def outreach(store: Store, job_id_: str) -> dict:

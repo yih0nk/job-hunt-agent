@@ -156,6 +156,12 @@ def _client(settings: Settings) -> anthropic.Anthropic:
     return anthropic.Anthropic(api_key=settings.api_key, max_retries=3)
 
 
+def web_search_tool(model: str, max_uses: int) -> dict:
+    """Anthropic's hosted web search with a hard cap on searches; Haiku takes the older tool version."""
+    version = "web_search_20250305" if model.startswith("claude-haiku") else "web_search_20260209"
+    return {"type": version, "name": "web_search", "max_uses": max_uses}
+
+
 def _call(settings: Settings, system: list[dict], content: list[dict] | str,
           out: type[T], kind: str, model: Optional[str] = None, max_tokens: int = 16000,
           tools: Optional[list[dict]] = None) -> T:
@@ -594,8 +600,7 @@ Write the messages in candidate.voice, from the candidate's real experience only
 def outreach(settings: Settings, profile: Profile, prefs: Preferences, job: dict, applied: bool) -> OutreachPlan:
     system = [{"type": "text", "text": OUTREACH_SYSTEM}, _profile_block(profile, prefs)]
     # Big companies need a few searches per person; 15 leaves room for 4 contacts (~$0.15 max).
-    tool = ({"type": "web_search_20250305", "name": "web_search", "max_uses": OUTREACH_SEARCHES} if settings.model.startswith("claude-haiku")
-            else {"type": "web_search_20260209", "name": "web_search", "max_uses": OUTREACH_SEARCHES})
+    tool = web_search_tool(settings.model, OUTREACH_SEARCHES)
     status = "The candidate has already applied." if applied else "The candidate is about to apply."
     return _call(settings, system, f"{_job_text(job)}\n\n{status}", OutreachPlan, "outreach", tools=[tool])
 

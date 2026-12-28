@@ -456,6 +456,46 @@ def run(body: RunIn):
     return {**out, "progress": pipeline.progress.as_dict()}
 
 
+NO_RUN = {"id": None, "mode": "", "kind": "", "status": "none", "started": None, "finished": None, "cost": 0.0,
+          "agents": [], "report": None, "summary": None, "error": "", "capped": ""}
+
+
+@app.get("/api/runs/latest")
+def latest_run():
+    """The newest run: its status, each agent's status and cost, and the daily report once it is finished."""
+    return orchestrator.run_view(store) or NO_RUN
+
+
+@app.get("/api/runs/{run_id}")
+def get_run(run_id: int):
+    view = orchestrator.run_view(store, run_id)
+    if view is None:
+        raise HTTPException(404, "No such run")
+    return view
+
+
+def _events(rows: list[dict], key: str, after: int) -> dict:
+    return {"events": rows, "last": rows[-1][key] if rows else after}
+
+
+@app.get("/api/runs/{run_id}/events")
+def run_events(run_id: int, after: int = 0, limit: int = 500):
+    """What the agents did in a run, oldest first, from sequence number `after` on. Poll with the returned `last`."""
+    row = store.run(run_id)
+    if row is None:
+        raise HTTPException(404, "No such run")
+    out = _events(store.events(run_id, after, max(1, min(limit, 1000))), "seq", after)
+    return {"run_id": run_id, **out, "running": row["finished"] is None and orchestrator.live_run == run_id}
+
+
+@app.get("/api/jobs/{jid}/events")
+def job_events(jid: str, after: int = 0, limit: int = 500):
+    """What the agents did on one role, in a run or from the Draft button, from event id `after` on."""
+    if not store.job(jid):
+        raise HTTPException(404, "No such job")
+    return {"job_id": jid, **_events(store.job_events(jid, after, max(1, min(limit, 1000))), "id", after)}
+
+
 @app.get("/api/progress")
 def get_progress():
     return pipeline.progress.as_dict()

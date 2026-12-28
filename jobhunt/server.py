@@ -625,11 +625,12 @@ def score_job(jid: str):
 def draft_job(jid: str, background: bool = False):
     if not store.job(jid):
         raise HTTPException(404, "No such job")
+    team = agents.mode(store.settings()) == "agents"     # the Applier agent drafts it; otherwise the quick pipeline
     if background:
         _need("tailor", "answers")
         llm.preflight(store.settings(), "tailor", "answers")
-        return pipeline.queue_draft(store, jid)
-    return _llm_errors(lambda: pipeline.draft(store, jid))
+        return pipeline.queue_draft(store, jid, orchestrator.draft_one if team else None)
+    return _llm_errors(lambda: (orchestrator.draft_one if team else pipeline.draft)(store, jid))
 
 
 @app.post("/api/jobs/{jid}/outreach")

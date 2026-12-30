@@ -163,7 +163,7 @@ class Settings(BaseModel):
     spend_cap_usd: float = DEFAULT_SPEND_CAP_USD   # paid calls stop at the cap; 0 = no cap
     spend_cap_set: bool = False           # True once the user picks a cap, so a 0 they chose is told from an old default
     spend_cap_per: Literal["run", "day"] = "day"
-    run_mode: Literal["agents", "quick"] = "agents"   # agents = a lead and four agents; quick = the fixed pipeline (local models always use it)
+    run_mode: Literal["agents", "quick"] = "quick"    # quick = the fixed pipeline (local models always use it); agents = a lead and four agents
 
 
 # --- LLM outputs (structured) -------------------------------------------------------

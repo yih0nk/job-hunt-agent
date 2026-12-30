@@ -23,11 +23,11 @@ def test_state_and_settings_carry_the_run_mode(api, store):
     state = lambda: {k: api.get("/api/state").json()[k] for k in ("can_agents", "run_mode")}
     assert state() == {"can_agents": False, "run_mode": "quick"}                # no key yet
     store.put_settings(Settings(api_key="x"))
-    assert state() == {"can_agents": True, "run_mode": "agents"}                # agents is the default
-    assert api.get("/api/settings").json()["run_mode"] == "agents"
-    assert api.put("/api/settings", json={"run_mode": "quick"}).json()["run_mode"] == "quick"
-    assert state() == {"can_agents": True, "run_mode": "quick"}
-    assert api.put("/api/settings", json={"run_mode": "turbo"}).json()["run_mode"] == "quick"      # unknown values are ignored
+    assert state() == {"can_agents": True, "run_mode": "quick"}                 # quick is the default
+    assert api.get("/api/settings").json()["run_mode"] == "quick"
+    assert api.put("/api/settings", json={"run_mode": "agents"}).json()["run_mode"] == "agents"
+    assert state() == {"can_agents": True, "run_mode": "agents"}
+    assert api.put("/api/settings", json={"run_mode": "turbo"}).json()["run_mode"] == "agents"     # unknown values are ignored
     for local in ({"score_provider": "local"}, {"draft_provider": "local"}):
         store.put_settings(Settings(api_key="x", local_model="qwen3:14b", **local))
         assert state() == {"can_agents": False, "run_mode": "quick"}            # any local step: the quick pipeline
@@ -37,14 +37,14 @@ def test_run_endpoint_picks_the_mode(monkeypatch, api, store):
     started, quick = [], []
     monkeypatch.setattr(orchestrator, "start", lambda st, kind="full", job_id=None, do_scan=True: started.append((kind, job_id, do_scan)) or 9)
     monkeypatch.setattr(pipeline, "run_in_background", lambda st, **kw: quick.append(kw) or True)
-    store.put_settings(Settings(api_key="x"))
+    store.put_settings(Settings(api_key="x", run_mode="agents"))
     post = lambda **body: {k: v for k, v in api.post("/api/run", json=body).json().items() if k != "progress"}
     assert post() == {"started": True, "mode": "agents", "run_id": 9}
     assert post(scan=False, draft=False) == {"started": True, "mode": "agents", "run_id": 9}
     assert post(mode="quick") == {"started": True, "mode": "quick", "run_id": None}
     assert post(score=False) == {"started": True, "mode": "quick", "run_id": None}          # a bare scan needs no model
     assert post(mode="quick", draft=False)["mode"] == "quick"
-    store.put_settings(Settings(api_key="x", run_mode="quick"))
+    store.put_settings(Settings(api_key="x"))                                   # the default is quick
     assert post()["mode"] == "quick" and post(mode="agents")["mode"] == "agents"
     store.put_settings(Settings(api_key="x", score_provider="local", local_model="m"))
     assert post(mode="agents")["mode"] == "quick"                               # local models never run agents
@@ -126,7 +126,7 @@ def test_latest_run_describes_a_quick_run_too(monkeypatch, api, store, profile):
 
 
 def test_an_agents_run_is_refused_when_the_daily_cap_is_already_spent(monkeypatch, api, store, profile):
-    setup(monkeypatch, store, profile, settings=Settings(api_key="x", spend_cap_usd=1.0, spend_cap_set=True))
+    setup(monkeypatch, store, profile, settings=Settings(api_key="x", run_mode="agents", spend_cap_usd=1.0, spend_cap_set=True))
     store.log_usage(None, "score", "claude-sonnet-5", {"input_tokens": 0, "output_tokens": 0}, 2.0)
     r = api.post("/api/run", json={})
     assert r.status_code == 402 and r.json()["error"] == "spend_cap"

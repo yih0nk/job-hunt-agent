@@ -96,7 +96,7 @@ def test_last_release_gains_the_agent_trace(tmp_path):
     assert _columns(path, "run_events") == {"id", "run_id", "seq", "ts", "agent", "job_id", "type", "summary", "cost"}
     run = st.last_run()
     assert (run["mode"], run["summary"]) == ("quick", {"drafted": 1, "cost": 0.5}) and st.job("j1")["company"] == "Acme"
-    assert st.settings().run_mode == "agents" and st.settings().spend_cap_usd == 3.0     # the new setting takes its default
+    assert st.settings().run_mode == "quick" and st.settings().spend_cap_usd == 3.0     # the new setting takes its default
     assert st.add_event(run["id"], "lead", "agent_start", "Lead started") == 1
     assert st.add_event(run["id"], "matcher", "tool_call", "Reading the posting", "j1", 0.01) == 2
     assert st.add_event(0, "applier", "agent_start", "Applier started", "j1") == 1       # each run counts from 1

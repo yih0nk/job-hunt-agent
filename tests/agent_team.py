@@ -95,7 +95,7 @@ def setup(monkeypatch, store, profile, team=None, companies=("Acme", "Beta", "Ga
     monkeypatch.setattr(llm, "spent_hook", store.spent_in_window)
     monkeypatch.setattr(llm, "_client", lambda s: team.client)
     store.put_doc("profile", profile)
-    store.put_settings(settings or Settings(api_key="x"))
+    store.put_settings(settings or Settings(api_key="x", run_mode="agents"))
     store.put_doc("preferences", Preferences(auto_draft=auto_draft, sources=[Source(id="s1", kind="listing_repo", repo="x/y")]))
     rows = [{"company": c, "title": "Software Engineer Intern", "location": "Remote, US", "url": "", "age_days": 1,
              "source_kind": "listing_repo", "description": LONG} for c in companies]
